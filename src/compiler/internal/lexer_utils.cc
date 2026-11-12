@@ -18,6 +18,7 @@
 
 #include "compiler/internal/lexer_utils.h"
 #include "compiler/internal/lexer.h"
+#include "compiler/internal/lexer_scan.h"
 #include "compiler/internal/lexer_rules_pp.h"
 
 #include <cstdio>    // for EOF
@@ -37,6 +38,7 @@
 #include "efuns.autogen.h"
 #include "vm/internal/base/program.h"
 #include "vm/internal/base/svalue.h"
+#include "vm/internal/base/vm_stack.h"
 #include "compiler.h"
 #include "keyword.h"
 #include "options.autogen.h"
@@ -55,8 +57,7 @@
 
 // FIXME: in master.h
 extern struct object_t* master_ob;
-// FIXME: in file.h
-extern const char* check_valid_path(const char*, object_t*, const char* const, int);
+#include "packages/core/file.h"
 
 // The include-path master apply (init_include_path) pushes its argument
 // onto the VM stack; safe_apply_master_ob pops it.
@@ -379,6 +380,48 @@ static int innermost_real_buffer_index(void* yyscanner) {
 // The storage behind the `current_line` macro (lexer.h): a reference to the
 // innermost real frame's native line counter, falling back to
 // lpc_lex_line_fallback when no scanner or buffer is live.
+// Look ahead k bytes (0 = the next one) WITHOUT consuming anything, walking
+// down the buffer stack exactly as lpc_lex_getc() walks it when a splice
+// drains -- but without popping, since a peek must leave the input alone.
+//
+// This exists so the raw readers can classify a construct before consuming
+// it. Deciding whether a "'" opens a character literal takes several bytes
+// of lookahead ('\101', '\x41'), and an earlier version of this did it by
+// reading those bytes and pushing them back into a private buffer. That
+// buffer could still hold bytes when the reader stopped -- at the ')' that
+// ends an argument list, at the newline that ends a directive -- and those
+// bytes were then gone from the input for good ("int x" scanned as "nt x").
+// Nothing here is ever removed from the stream before it is classified, so
+// there is nothing that can be left behind.
+//
+// The top buffer's next byte lives in `held`: Flex writes a NUL over it at
+// the current position and keeps the original there. Lower buffers had
+// theirs written back when they were switched away from, so they read
+// straight out of the buffer.
+int lpc_lex_peek(void* yyscanner, int k) {
+  int count = lpc_lex_buffer_count(yyscanner);
+  for (int i = count - 1; i >= 0 && k >= 0; --i) {
+    const char* base = nullptr;
+    const char* limit = nullptr;
+    const char* pos = nullptr;
+    char held = 0;
+    if (!lpc_lex_buffer_extents(yyscanner, i, &base, &limit, &pos, &held)) {
+      continue;
+    }
+    ptrdiff_t avail = limit - pos;
+    if (avail <= 0) {
+      continue;  // drained: lpc_lex_getc() would pop it and read the parent
+    }
+    if (k < avail) {
+      bool const is_top = (i == count - 1);
+      char c = (is_top && k == 0) ? (held != 0 ? held : *pos) : pos[k];
+      return static_cast<unsigned char>(c);
+    }
+    k -= static_cast<int>(avail);
+  }
+  return 0;
+}
+
 int& lpc_lex_current_line_ref(void) {
   void* yyscanner = active_scanner;
   if (yyscanner == nullptr) {
@@ -536,6 +579,8 @@ void push_function_context() {
   fc->bindable = 0;
   fc->entry_num_locals = max_num_locals;
   fc->parent = current_function_context;
+  fc->saved_keep_errors = context & KEEP_ERRORS_CONTEXT;
+  context &= ~KEEP_ERRORS_CONTEXT;
 
   current_function_context = fc;
 }
@@ -549,6 +594,7 @@ void pop_function_context() {
     --failed_function_context_pushes;
     return;
   }
+  context = (context & ~KEEP_ERRORS_CONTEXT) | current_function_context->saved_keep_errors;
   current_function_context = current_function_context->parent;
   last_function_context--;
 }
@@ -775,8 +821,9 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
       if (live_expansion_stack.size() >= kLpcMaxExpansionNesting) {
         lexerror("Macro expansion nested too deep");
       } else if (!m.is_function_like) {
-        // __LINE__/__FILE__/__DIR__ expand from the live scan position;
-        // any other object-like macro pushes its RAW body as a fresh Flex
+        // __LINE__ expands from the live scan position; __FILE__/__DIR__
+        // from the object being compiled (see lpc_lex_builtin_macro).
+        // Any other object-like macro pushes its RAW body as a fresh Flex
         // buffer -- nested macro references are resolved when the rescan
         // reaches them, right here, one buffer per level (no textual
         // pre-expansion pass). The frame pushed alongside doubles as the
@@ -807,7 +854,6 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
         // level and cap chains at a few thousand.
         return LPC_TOKEN_RESCAN;
       } else {
-        int saved_line = current_line;
         int saved_total = total_lines;
         // Characters are read THROUGH Flex (lpc_lex_getc: its buffer,
         // in-memory buffers) rather than from raw `outp` -- no rewind/flush
@@ -820,24 +866,67 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
         // old raw-read version).
         ScratchString consumed_text;
 
-        auto get_next_char = [&]() -> char {
-          int gc = lpc_lex_getc(yyscanner);
-          if (gc <= 0) {
-            return '\0';
+        // Everything pulled from the stream is recorded for the
+        // no-parenthesis restore below, which pushes the text back as a
+        // fresh splice buffer rather than rewinding a pointer (a saved outp
+        // would dangle across a refill_buffer() memmove -- a latent
+        // corruption in the old raw-read version). `unit` collects one
+        // lexical unit's raw spelling for the classifier.
+        struct ArgSrc {
+          void* yyscanner;
+          ScratchString* consumed;
+          ScratchString unit;
+
+          int peek(int k) const { return lpc_lex_peek(yyscanner, k); }
+          void advance() {
+            int gc = lpc_lex_getc(yyscanner);
+            if (gc > 0) keep(gc);
           }
-          consumed_text += static_cast<char>(gc);
-          return static_cast<char>(gc);
+          void keep(int c) {
+            unit += static_cast<char>(c);
+            *consumed += static_cast<char>(c);
+          }
+        };
+        ArgSrc src{yyscanner, &consumed_text, ScratchString()};
+
+        // Strings, character literals and comments are recognised by the
+        // shared classifier (lexer_scan.h) rather than by a private copy of
+        // those rules: this reader used to have its own, and it disagreed
+        // with the DFA about an apostrophe -- one in a comment inside an
+        // argument list opened a character literal that ran to end of file
+        // (#1362). Line counting stays here, because only this caller knows
+        // which of the bytes it consumes will be handed back to be counted
+        // again (current_line is native; see the restore below).
+        auto next_unit = [&]() -> lpc_lex::UnitInfo {
+          src.unit.clear();
+          return lpc_lex::scan_one_unit(src);
         };
 
-        char c;
-        while (true) {
-          c = get_next_char();
-          if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            if (c == '\n') {
-              total_lines++;  // line counting itself is native (yyinput)
+        char c = '\0';
+        for (;;) {
+          lpc_lex::UnitInfo u = next_unit();
+          total_lines += u.newlines;  // line counting itself is native (yyinput)
+          if (u.unit == lpc_lex::Unit::kEof) {
+            c = '\0';
+            break;
+          }
+          if (u.unit == lpc_lex::Unit::kBlockComment || u.unit == lpc_lex::Unit::kLineComment) {
+            // A comment sits where whitespace may: MES /* why */ (x) is an
+            // invocation. On end of file inside one, fall through to the
+            // no-parenthesis path, which restores the text and lets the
+            // ordinary scan report the unterminated comment.
+            if (u.unterminated) {
+              c = '\0';
+              break;
             }
             continue;
           }
+          char first = src.unit.empty() ? '\0' : src.unit[0];
+          if (u.unit == lpc_lex::Unit::kOrdinary &&
+              (first == ' ' || first == '\t' || first == '\n' || first == '\r')) {
+            continue;
+          }
+          c = first;
           break;
         }
 
@@ -845,36 +934,35 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
           ScratchVector<ScratchString> args;
           ScratchString arg;
           int depth = 0;
-          char inq = 0;
-          while (true) {
-            char ch = get_next_char();
-            if (ch == '\0') {
+          for (;;) {
+            lpc_lex::UnitInfo u = next_unit();
+            total_lines += u.newlines;  // line counting itself is native
+            if (u.unit == lpc_lex::Unit::kEof) {
               lexerror("End of file in macro arguments");
               break;
             }
-            if (ch == '\n') {
-              total_lines++;  // line counting itself is native (yyinput)
-            }
-            if (inq) {
-              if (ch == '\\') {
-                arg += ch;
-                char ch2 = get_next_char();
-                if (ch2 == '\0') {
-                  lexerror("End of file in macro arguments");
-                  break;
-                }
-                if (ch2 == '\n') {
-                  total_lines++;  // line counting itself is native (yyinput)
-                }
-                arg += ch2;
-                continue;
+            if (u.unit == lpc_lex::Unit::kBlockComment || u.unit == lpc_lex::Unit::kLineComment) {
+              if (u.unterminated) {
+                lexerror("End of file in a comment");
+                break;
               }
-              arg += ch;
-              if (ch == inq) inq = 0;
-            } else if (ch == '"' || ch == '\'' || ch == '`') {
-              inq = ch;
-              arg += ch;
-            } else if (ch == '(') {
+              // A comment is whitespace, and one space of it (C, and what
+              // the driver already does for a comment inside a macro BODY).
+              arg += ' ';
+              continue;
+            }
+            if (u.unit != lpc_lex::Unit::kOrdinary) {
+              // A string, template or character literal: raw spelling, which
+              // cannot be altered and inside which nothing is punctuation.
+              if (u.unterminated) {
+                lexerror("End of file in macro arguments");
+                break;
+              }
+              arg += src.unit;
+              continue;
+            }
+            char ch = src.unit[0];
+            if (ch == '(') {
               depth++;
               arg += ch;
             } else if (ch == ')') {
@@ -895,10 +983,10 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
               // Collapse it to a space here: the count stays with the
               // consumption (right, because an UNUSED parameter's text
               // never reappears at all), and splices carry no newlines.
-              // Quoted text (the inq path above) is kept verbatim -- a
-              // string literal's bytes can't be altered; a raw newline
-              // inside a quoted macro argument still double-counts, an
-              // accepted pathological corner.
+              // Text inside a literal is kept verbatim by the branch above
+              // -- a string's bytes can't be altered; a raw newline inside
+              // a quoted macro argument still double-counts, an accepted
+              // pathological corner.
               arg += (ch == '\n') ? ' ' : ch;
             }
           }
@@ -928,7 +1016,15 @@ int lpc_lex_resolve_identifier(union YYSTYPE* yylval_param, struct YYLTYPE* /*yy
           // No '(' follows: not an invocation. Put every probed byte back
           // (see consumed_text's comment) and let the identifier resolve
           // as a plain symbol; the pushed-back bytes are scanned next.
-          current_line = saved_line;
+          //
+          // Only total_lines is rewound. current_line is the CURRENT
+          // BUFFER's yylineno (lexer.h), which yyinput() already advanced
+          // for every newline probed above -- and the pushed-back copy is
+          // scanned as its own buffer, whose count is discarded when it
+          // pops, so a rewind here loses those lines outright and every
+          // __LINE__, diagnostic and traceback below this point is short by
+          // that many. total_lines is a plain global with no such per-buffer
+          // reset, so the rescan really does re-add its share.
           total_lines = saved_total;
           if (!consumed_text.empty()) {
             push_arena_string(consumed_text, /*is_expansion=*/0, yyscanner);
@@ -2122,6 +2218,10 @@ void init_include_path() {
           current_file, elem);
       return;
     }
+    /* Kept exactly as the master spelled it: inc_open() hands each candidate
+     * built from it to valid_read(), and a mudlib may key its include policy
+     * on that spelling. The name recorded for the program is normalized
+     * there instead. */
     path.emplace_back(elem);
   }
   inc_path = std::move(path);
@@ -2134,9 +2234,9 @@ std::pair<int, std::string> inc_open(std::string_view name, bool check_local) {
 
   if (check_local) {
     buf = merge(name);
-    const char* tmp = check_valid_path(buf.c_str(), master_ob, "include", 0);
-    if (tmp) {
-      int fd = open(tmp, O_RDONLY);
+    vm::Value tmpv = check_valid_path(buf.c_str(), master_ob, "include", 0);
+    if (tmpv.is(T_STRING)) {
+      int fd = open(tmpv->u.string, O_RDONLY);
       if (fd != -1) {
 #ifdef _WIN32
         _setmode(fd, _O_BINARY);
@@ -2154,15 +2254,27 @@ std::pair<int, std::string> inc_open(std::string_view name, bool check_local) {
   for (const auto& path : inc_path) {
     buf.clear();
     buf.append(path);
-    buf += '/';
+    /* A mudlib that spells its include dirs with a trailing slash
+     * ("/std/object/include/") is not an error; joining blindly just made
+     * "/std/object/include//header.h". */
+    if (!buf.empty() && buf.back() != '/') {
+      buf += '/';
+    }
     buf.append(name);
-    const char* tmp = check_valid_path(buf.c_str(), master_ob, "include", 0);
-    if (tmp) {
-      int fd = open(tmp, O_RDONLY);
+    vm::Value tmpv = check_valid_path(buf.c_str(), master_ob, "include", 0);
+    if (tmpv.is(T_STRING)) {
+      int fd = open(tmpv->u.string, O_RDONLY);
       if (fd != -1) {
 #ifdef _WIN32
         _setmode(fd, _O_BINARY);
 #endif
+        /* The resolved name becomes current_file and, through add_slash(),
+         * an include_list() entry, so it takes the root-relative form a
+         * configured include dir produces. A master::get_include_path()
+         * directory is spelled absolute ("/std/include"), and keeping its
+         * slash came back out of add_slash() as "//std/include/foo.h", a
+         * path stat() cannot open. */
+        buf.erase(0, buf.find_first_not_of('/'));
         return {fd, buf};
       }
     }

@@ -16,6 +16,7 @@
 #include "extensions/compile_service/compile_service.h"
 #endif
 #include "vm/vm.h"
+#include "vm/internal/base/vm_stack.h"
 
 #include "packages/core/heartbeat.h"
 #include "packages/core/reclaim.h"

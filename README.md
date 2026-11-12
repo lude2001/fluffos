@@ -18,7 +18,7 @@ This is **not** the official FluffOS repository.
 | This distribution | [`lude2001/fluffos`](https://github.com/lude2001/fluffos) |
 | Official documentation | [fluffos.info](https://www.fluffos.info/) |
 
-The current codebase was re-established on the official `v2026.0901.0` stable
+The upstream source baseline is the official `v2026.1101.0` stable
 release. Official releases are reviewed read-only and adopted deliberately;
 this repository does not continuously mirror upstream `master`.
 
@@ -26,7 +26,9 @@ See the [upstream merge tracker](docs/superpowers/upstream-merge-tracker.md) for
 the exact upstream snapshot, retained local capabilities, validation evidence,
 and intentionally excluded changes. The
 [migration plan](docs/superpowers/plans/2026-09-15-official-stable-rebase-migration.md)
-records the rebaseline and rollback boundary.
+records the initial rebaseline and rollback boundary. The
+[November migration report](docs/superpowers/reports/2026-11-12-v2026.1101.0-local-migration.md)
+records the local upgrade checks and remaining platform coverage.
 
 ## What this distribution keeps
 

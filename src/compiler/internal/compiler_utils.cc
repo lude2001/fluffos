@@ -12,6 +12,7 @@
 #include "lexer.h"
 #include "compiler.h"
 #include "vm/vm.h"
+#include "vm/internal/base/vm_stack.h"
 
 #define OR_BUFFER | T_BUFFER
 
@@ -114,7 +115,20 @@ void init_instrs() {
   add_instr_name("(void)assign", "c_void_assign();\n", F_VOID_ASSIGN, T_NUMBER);
   add_instr_name("(void)assign_local", "c_void_assign_local(fp + %i);\n", F_VOID_ASSIGN_LOCAL,
                  T_NUMBER);
+  add_instr_name("assign_local", "c_assign_local(fp + %i);\n", F_ASSIGN_LOCAL, T_ANY);
+  add_instr_name("assign_global", "c_assign_global(%i);\n", F_ASSIGN_GLOBAL, T_ANY);
+  add_instr_name("(void)assign_global", "c_void_assign_global(%i);\n", F_VOID_ASSIGN_GLOBAL,
+                 T_NUMBER);
   add_instr_name("assign", "c_assign();\n", F_ASSIGN, T_ANY);
+  add_instr_name("local_op", 0, F_LOCAL_OP, T_ANY);
+  add_instr_name("global_op", 0, F_GLOBAL_OP, T_ANY);
+  add_instr_name("index_local_op", 0, F_INDEX_LOCAL_OP, T_ANY);
+  add_instr_name("index_global_op", 0, F_INDEX_GLOBAL_OP, T_ANY);
+  add_instr_name("member_op", 0, F_MEMBER_OP, T_ANY);
+  add_instr_name("map_member_op", 0, F_MAP_MEMBER_OP, T_ANY);
+  add_instr_name("index_op", 0, F_INDEX_OP, T_ANY);
+  add_instr_name("member_index_op", 0, F_MEMBER_INDEX_OP, T_ANY);
+  add_instr_name("map_member_index_op", 0, F_MAP_MEMBER_INDEX_OP, T_ANY);
   add_instr_name("branch", 0, F_BRANCH, -1);
   add_instr_name("bbranch", 0, F_BBRANCH, -1);
   add_instr_name("byte", 0, F_BYTE, T_NUMBER);

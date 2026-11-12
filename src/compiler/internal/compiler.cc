@@ -3,6 +3,7 @@
 #include "compiler.h"
 #include "compiler/internal/compiler_utils.h"
 
+#include <cmath>    // for trunc
 #include <cstdlib>  // for qsort
 #include <cstdio>   // for sprintf
 
@@ -1086,11 +1087,12 @@ static void overload_function(program_t* prog, int index, program_t* defprog, in
   if ((pragmas & PRAGMA_WARNINGS) &&
       !((oldflags | newflags) & (FUNC_NO_CODE | DECL_PRIVATE | DECL_HIDDEN)) &&
       (oldflags & FUNC_INHERITED)) {
-    /* don't scream if one is private.  Why not?  Because I said so.
-     * private is pretty screwed up anyway.  In the future there
-     * won't be such a clash b/c private won't come up the tree.
-     * This also give the coder a way to shut the compiler up when
-     * you do inherit the same object twice in different branches :)
+    /* don't scream if one is private. Hidden/private slots keep their
+     * own definition (see handle_functions); a later inherit with the
+     * same private name is not an override of the earlier inherit's
+     * internal calls (issue #1400). This also gives the coder a way to
+     * shut the compiler up when you inherit the same object twice in
+     * different branches.
      */
     if (!(oldflags & (DECL_PRIVATE | DECL_HIDDEN)) && !(newflags & (DECL_PRIVATE | DECL_HIDDEN))) {
       char buf[1024];
@@ -1409,6 +1411,13 @@ int compatible_types(int t1, int t2) {
   if (t1 & TYPE_MOD_CLASS) {
     return t1 == t2;
   }
+  /* A class is compatible only with the same class (above) or mixed. t2's
+   * class type word (TYPE_MOD_CLASS | index, >= 0x80) must not reach the
+   * `1 << t2` below: `class Box c; c %= 2.5;` shifted by >= 128 -- undefined
+   * behaviour, and a UBSan abort on the sanitizer builds. */
+  if (t2 & TYPE_MOD_CLASS) {
+    return 0;
+  }
   if (t1 & TYPE_MOD_ARRAY) {
     if (!(t2 & TYPE_MOD_ARRAY)) {
       return 0;
@@ -1456,6 +1465,13 @@ int compatible_types2(int t1, int t2) {
   }
   if (t1 & TYPE_MOD_CLASS) {
     return t1 == t2;
+  }
+  /* A class is compatible only with the same class (above) or mixed. t2's
+   * class type word (TYPE_MOD_CLASS | index, >= 0x80) must not reach the
+   * `1 << t2` below: `class Box c; c %= 2.5;` shifted by >= 128 -- undefined
+   * behaviour, and a UBSan abort on the sanitizer builds. */
+  if (t2 & TYPE_MOD_CLASS) {
+    return 0;
   }
   if (t1 & TYPE_MOD_ARRAY) {
     if (!(t2 & TYPE_MOD_ARRAY)) {
@@ -1991,7 +2007,11 @@ int define_new_variable(const char* name, int type) {
   np = reinterpret_cast<const char**>(allocate_in_mem_block(A_VAR_NAME, sizeof(char*)));
   *np = name;
   tp = reinterpret_cast<lpc_type_t*>(allocate_in_mem_block(A_VAR_TYPE, sizeof(lpc_type_t)));
-  *tp = type;
+  // define_variable() may add DECL_NOSAVE when this name already exists
+  // (inherited or earlier in this file) so save_object() emits one key.
+  // That flag used to live only in A_VAR_TEMP and never reached
+  // prog->variable_types (#1381).
+  *tp = VAR_TEMP(n)->type;
   symbol_record(OP_SYMBOL_VAR, current_file, current_line, name);
   return n;
 }
@@ -2218,7 +2238,7 @@ short store_prog_string(const char* str) {
   //
   // Cheap and idempotent -- a string already interned by an earlier compile
   // just reads its cached tag straight back.
-  u8_string_is_ascii_cached(str, static_cast<int32_t>(strlen(str)), /*counted=*/true);
+  (void)u8_string_is_ascii_cached(str, static_cast<int32_t>(strlen(str)), /*counted=*/true);
 
   STRING_HASH(hash, str);
   idxp = &string_idx[hash];
@@ -2455,6 +2475,26 @@ parse_node_t* promote_to_float(parse_node_t* node) {
   return expr;
 }
 
+/* Warn that a value the compiler KNOWS is a float is about to be truncated
+ * into an int slot (assignment, initializer, op=, return). The coercion
+ * itself is deliberate (#1303) but silent, so `x *= 0.85` zeroes x and
+ * `int b = 2.75` stores 2 with nothing in any log (#1413). Only call this
+ * for a statically-float value: the dynamic call_other / index paths that
+ * also reach promote_to_int() have no static type to be sure of. A float
+ * literal with no fractional part (`int i = 2.0`) loses nothing. Suppressed
+ * by `#pragma no_warnings`, which yywarn() already honours. */
+void warn_float_truncated_to_int(parse_node_t* node) {
+  if (node->type != TYPE_REAL) {
+    return;
+  }
+  if (node->kind == NODE_REAL && node->v.real == std::trunc(node->v.real)) {
+    return;
+  }
+  yywarn(
+      "Float value truncated to int; the fractional part is discarded. Use to_int() to make "
+      "the conversion explicit, or declare the destination float.");
+}
+
 parse_node_t* promote_to_int(parse_node_t* node) {
   parse_node_t* expr;
   if (node->kind == NODE_REAL) {
@@ -2562,6 +2602,7 @@ parse_node_t* do_promotions(parse_node_t* node, int type) {
     }
   }
   if (type == TYPE_NUMBER && node->type == TYPE_REAL) {
+    warn_float_truncated_to_int(node);
     return promote_to_int(node);
   }
   if (type == TYPE_BUFFER &&
@@ -2933,7 +2974,10 @@ program_t* compile_file(std::string_view source, const char* name, vm_context_t*
   int saved_current_line = current_line;
   int saved_current_line_base = current_line_base;
   int saved_current_line_saved = current_line_saved;
-  int saved_total_lines = total_lines;
+  // total_lines is a process-wide compile statistic for
+  // query_load_average()'s "comp lines/s", not per-file state. Nested
+  // compile_file() (inherit) and this DEFER must leave it accumulated;
+  // restoring it here zeroed every load after the Flex migration (#1385).
   const char* saved_current_file = current_file;
   int saved_current_file_id = current_file_id;
   int saved_pragmas = pragmas;
@@ -3039,7 +3083,6 @@ program_t* compile_file(std::string_view source, const char* name, vm_context_t*
       current_line = saved_current_line;
       current_line_base = saved_current_line_base;
       current_line_saved = saved_current_line_saved;
-      total_lines = saved_total_lines;
       current_file = saved_current_file;
       current_file_id = saved_current_file_id;
       pragmas = saved_pragmas;
@@ -3286,7 +3329,42 @@ static void handle_functions() {
         /* except the case where new_index is actually final_index */
 
         if (new_index != final_index) {
-          prog_flags[new_index] = FUNC_ALIAS | final_index;
+          /* A hidden (inherited private) slot must keep its own definition.
+           * F_CALL_FUNCTION_BY_ADDRESS in the inherit's bytecode indexes
+           * this slot via function_index_offset; aliasing it to a later
+           * inherit's same-named private made pa->a_call() run pb's
+           * function (issue #1400). Public/visible overloads still alias.
+           *
+           * A hidden slot can also be an ALIAS carried down from the
+           * inherit: the inherit overrode an inherited function with its
+           * own private one. Its flags are then FUNC_ALIAS plus the target's
+           * decl flags, which must never be stored as-is (the decl bits read
+           * as an alias index). Re-aim it at the inherit's own private
+           * target, rebased into this program: that target is hidden here
+           * too, so it keeps its own slot and the alias stays one hop. A
+           * same-named function in this program cannot bind to it.
+           *
+           * Only a hidden slot with a body has anything to keep. A private
+           * prototype the inherit never defined is a forward declaration
+           * that a descendant fulfils (`private void hook();` called from
+           * the inherit's code), so it aliases to the final definition like
+           * any overload. Its flags carry the PROTOTYPE/UNDEFINED bits of
+           * what it resolves to, alias or not, which also guarantees the
+           * re-aim target above has a body and is not itself re-aliased. */
+          if ((cur_def->flags & DECL_HIDDEN) &&
+              !(cur_def->flags & (FUNC_PROTOTYPE | FUNC_UNDEFINED))) {
+            if (cur_def->flags & FUNC_ALIAS) {
+              program_t* parent = INHERIT(cur_def->offset)->prog;
+              prog_flags[new_index] =
+                  FUNC_ALIAS |
+                  (INHERIT(cur_def->offset)->function_index_offset +
+                   (parent->function_flags[cur_def->function_index_offset] & ~FUNC_ALIAS));
+            } else {
+              prog_flags[new_index] = cur_def->flags;
+            }
+          } else {
+            prog_flags[new_index] = FUNC_ALIAS | final_index;
+          }
         }
       }
     }
@@ -3297,7 +3375,8 @@ static void handle_functions() {
  * The program has been compiled. Prepare a 'program_t' to be returned.
  */
 static program_t* epilog(void) {
-  int size, i, lnsz, lnoff;
+  int size, i;
+  size_t lnsz, lnoff;
   char* p;
   int num_func;
   ident_hash_elem_t* ihe;
@@ -3449,6 +3528,25 @@ static program_t* epilog(void) {
     size += align(num_func * sizeof(unsigned short));
   }
 
+  /* A_INCLUDES is outside NUMPAREAS (compile-time only historically);
+   * persist it so include_list() can report the files this program
+   * actually opened (issue #1356). */
+  size += align(mem_block[A_INCLUDES].current_size);
+
+  /* file_info header is two ints:
+   *   [0] total bytes of the file_info+line_info allocation
+   *       (dump_line_numbers / dump_prog_json use it as li_end)
+   *   [1] offset in lpc_file_info_t units to the line-number bytes
+   *       (find_line, main_lpcc, the disassembler)
+   * Then (count, file-id) pairs. Words are int so they match current_line
+   * and the rest of the line-number pipeline (issue #1359). Compute the
+   * sizes in size_t to avoid signed overflow, then store as int -- they
+   * fit whenever mem_block could build the table.
+   */
+  lnoff = 2 + static_cast<size_t>(mem_block[A_FILE_INFO].current_size) / sizeof(lpc_file_info_t);
+  lnsz = lnoff * sizeof(lpc_file_info_t) +
+         static_cast<size_t>(mem_block[A_LINENUMBERS].current_size);
+
   p = reinterpret_cast<char*>(DMALLOC(size, TAG_PROGRAM, "epilog: 1"));
   prog = new (p) program_t;
   prog->total_size = size;
@@ -3470,16 +3568,13 @@ static program_t* epilog(void) {
   total_num_prog_blocks++;
   total_prog_block_size += size;
 
-  /* Format is now:
-   * <short total size> <short line_info_offset> <file info> <line info>
+  /* Format:
+   * <int total size> <int line_info_offset> <file info> <line info>
    */
-  lnoff = 2 + (mem_block[A_FILE_INFO].current_size / sizeof(short));
-  lnsz = lnoff * sizeof(short) + mem_block[A_LINENUMBERS].current_size;
+  prog->file_info = reinterpret_cast<lpc_file_info_t*>(DMALLOC(lnsz, TAG_LINENUMBERS, "epilog"));
 
-  prog->file_info = reinterpret_cast<unsigned short*>(DMALLOC(lnsz, TAG_LINENUMBERS, "epilog"));
-
-  prog->file_info[0] = static_cast<unsigned short>(lnsz);
-  prog->file_info[1] = static_cast<unsigned short>(lnoff);
+  prog->file_info[0] = static_cast<lpc_file_info_t>(lnsz);
+  prog->file_info[1] = static_cast<lpc_file_info_t>(lnoff);
 
   memcpy((reinterpret_cast<char*>(&prog->file_info[2])), mem_block[A_FILE_INFO].block,
          mem_block[A_FILE_INFO].current_size);
@@ -3603,6 +3698,14 @@ static program_t* epilog(void) {
     copy_in(A_INHERITS, &p);
   } else {
     prog->inherit = nullptr;
+  }
+
+  prog->include_names_size = mem_block[A_INCLUDES].current_size;
+  if (prog->include_names_size) {
+    prog->include_names = p;
+    copy_in(A_INCLUDES, &p);
+  } else {
+    prog->include_names = nullptr;
   }
 
   prog->apply_lookup_table.reset(nullptr);
@@ -3902,11 +4005,12 @@ void prepare_cases(parse_node_t* pn, int start) {
       save_file_info(current_file_id, current_line - current_line_saved);
       current_line_saved = current_line;
 
-      translate_absolute_line(
-          (*ce)->line, reinterpret_cast<unsigned short*>(mem_block[A_FILE_INFO].block), &fi1, &l1);
-      translate_absolute_line((*(ce - 1))->line,
-                              reinterpret_cast<unsigned short*>(mem_block[A_FILE_INFO].block), &fi2,
-                              &l2);
+      {
+        auto* fi_base = reinterpret_cast<lpc_file_info_t*>(mem_block[A_FILE_INFO].block);
+        auto* fi_end = fi_base + mem_block[A_FILE_INFO].current_size / sizeof(lpc_file_info_t);
+        translate_absolute_line((*ce)->line, fi_base, &fi1, &l1, fi_end);
+        translate_absolute_line((*(ce - 1))->line, fi_base, &fi2, &l2, fi_end);
+      }
       f1 = PROG_STRING(fi1 - 1);
       f2 = PROG_STRING(fi2 - 1);
 
@@ -3950,35 +4054,16 @@ void prepare_cases(parse_node_t* pn, int start) {
 }
 
 void save_file_info(int file_id, int lines) {
-  /* The count is 16 bits wide (the whole table is unsigned short pairs), so
-   * a file -- or one contiguous stretch of a file between #includes -- of
-   * 65536 lines used to wrap to 0. translate_absolute_line()'s first pass
-   * then subtracts 0 without ever reducing the line it is looking for, walks
-   * off the end of the table, and returns whatever garbage it lands on as a
-   * file index; the caller feeds that straight to progp->strings[idx - 1].
-   * The first runtime error reported from such a file segfaults the driver.
-   *
-   * Emit the count in chunks of at most 65535 carrying the same file id.
-   * The format is unchanged and the decoder needs no change either: its
-   * second pass already sums every earlier entry with the same file id when
-   * it reconstructs the file-relative line, so a split file decodes exactly
-   * as an unsplit one would have.
-   *
-   * do/while, not while: a zero-line entry is legitimate (an #include on the
-   * first line of a file leaves no lines before it) and must still emit
-   * exactly one entry, as it always did. */
-  do {
-    unsigned short fi[2];
-    int const chunk = (lines > 0xffff) ? 0xffff : lines;
+  /* One (count, file-id) pair per contiguous stretch. Words are int, so
+   * a 65536-line file is a single entry -- the 16-bit wrap that used to
+   * make translate_absolute_line() walk off the table (issue #1355 /
+   * #1359) cannot happen. A zero-line entry is still legitimate (an
+   * #include on the first line of a file) and must emit exactly one pair. */
+  lpc_file_info_t fi[2];
 
-    /* unsigned short, not short: this is how the table is read back, and
-     * storing a count above 32767 through a signed short was needless
-     * implementation-defined behaviour. */
-    fi[0] = static_cast<unsigned short>(chunk);
-    fi[1] = static_cast<unsigned short>(file_id);
-    add_to_mem_block(A_FILE_INFO, (char*)&fi[0], sizeof(fi));
-    lines -= chunk;
-  } while (lines > 0);
+  fi[0] = lines < 0 ? 0 : lines;
+  fi[1] = file_id;
+  add_to_mem_block(A_FILE_INFO, reinterpret_cast<char*>(&fi[0]), sizeof(fi));
 }
 
 int add_program_file(const char* name, int top) {

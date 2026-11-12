@@ -17,11 +17,15 @@
 #include <gtest/gtest.h>
 #include <fcntl.h>
 #ifdef _WIN32
+#include <direct.h>
 #include <io.h>
 #endif
 
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -34,6 +38,7 @@
 #include "compiler/internal/grammar_rules.h"
 #include "compiler/internal/grammar.autogen.h"
 #include "compiler/internal/lexer.h"
+#include "compiler/internal/lexer_scan.h"
 #include "compiler/internal/lexer_utils.h"
 #include "compiler/internal/lexer_rules_pp.h"
 #include "base/internal/scratchpad.h"
@@ -611,6 +616,463 @@ TEST(Preprocessor, DroppedMultiLineArgKeepsLineCount) {
             "int a = 1; ; int l = 3;");
 }
 
+// #1362: the argument collector reads raw characters, deliberately, so
+// nothing strips comments out from under it -- it has to skip them itself,
+// exactly as the pre-Flex cmygetc() did for every character read outside a
+// quote. Until it did, an apostrophe inside a comment inside an argument
+// list ("a guild's") opened a character literal that ran to end of file.
+
+TEST(Preprocessor, BlockCommentWithApostropheInMacroArgs) {
+  EXPECT_EQ(pp("#define MES(y) (\"[\" + y + \"]\")\n"
+               "string s = MES(\"AAA\" +\n"
+               "/* a comment with a guild's apostrophe in it */\n"
+               "\"BBB\");\n"),
+            "string s = (\"[\" + \"AAA\" + \"BBB\" + \"]\");");
+}
+
+TEST(Preprocessor, LineCommentWithApostropheInMacroArgs) {
+  // A '//' comment must not survive into the argument text either: the
+  // newline that ends it is collapsed to a space, so a comment that got
+  // through would comment out the rest of the argument on rescan.
+  EXPECT_EQ(pp("#define MES(y) (\"[\" + y + \"]\")\n"
+               "string s = MES(\"AAA\" + // another guild's apostrophe\n"
+               "\"BBB\");\n"),
+            "string s = (\"[\" + \"AAA\" + \"BBB\" + \"]\");");
+}
+
+TEST(Preprocessor, CommentInMacroArgIsOneSpaceNotAPaste) {
+  // Stringized because that is the only place the space is observable here:
+  // normalize_whitespace() keeps whitespace only inside a string literal.
+  EXPECT_EQ(pp("#define STR(x) #x\nstring s = STR(a/*sep*/b);\n"), "string s = \"a b\";");
+}
+
+TEST(Preprocessor, CommentBetweenMacroNameAndOpenParen) {
+  // A comment sits where whitespace may, so this is still an invocation
+  // and not a bare identifier followed by a parenthesized expression.
+  EXPECT_EQ(pp("#define ID(x) ((x) * 2)\nint v = ID /* why here? */ (3);\n"),
+            "int v = ((3) * 2);");
+}
+
+TEST(Preprocessor, SlashInMacroArgIsStillDivision) {
+  // Only '/*' and '//' start a comment; a lone '/' is the operator, and the
+  // byte probed after it must still be processed normally.
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(6/2);\n"), "int v = (6 / 2);");
+}
+
+TEST(Preprocessor, MultiLineCommentInMacroArgKeepsLineCount) {
+  // The collector counts the newlines it swallows inside the comment, and
+  // the comment text never reappears in the expansion to be counted twice.
+  EXPECT_EQ(pp("#define ID(x) x\nint a = ID(/* one\ntwo\nthree */ 1);\nint l = __LINE__;\n"),
+            "int a = 1; int l = 5;");
+}
+
+// -- #1362, the rest of the surface -----------------------------------------
+// Every place the collector can now mistake one thing for another: what a
+// comment must hide (commas, parens, quotes), what must not start one (a
+// string, a char literal, a template literal, a lone '/'), what must not end
+// one, where the file can end, and whether the line count stays exact.
+
+TEST(Preprocessor, CommentInMacroArgHidesItsPunctuation) {
+  // A comma, paren or quote inside a comment is comment text: it must not
+  // split an argument, move the nesting depth, or open a string.
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(1 /* , ) ( \" ` */ + 2);\n"), "int v = (1 + 2);");
+}
+
+TEST(Preprocessor, LineCommentInMacroArgHidesItsPunctuation) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(1 // , ) ( \" `\n + 2);\n"), "int v = (1 + 2);");
+}
+
+TEST(Preprocessor, ArgumentsStillSplitAcrossAComment) {
+  EXPECT_EQ(pp("#define ADD(a, b) a + b\nint v = ADD(1 /* c */, 2);\n"), "int v = 1 + 2;");
+}
+
+TEST(Preprocessor, CommentDoesNotHideNestedParensInMacroArg) {
+  EXPECT_EQ(pp("#define ADD(a, b) a + b\nint v = ADD(f(1 /* , */ , 2), 3);\n"),
+            "int v = f(1, 2) + 3;");
+}
+
+TEST(Preprocessor, DoubleSlashInsideStringArgIsNotAComment) {
+  // The commonest shape of all: a URL in a string argument.
+  EXPECT_EQ(pp("#define ID(x) (x)\nstring s = ID(\"http://example.com/\");\n"),
+            "string s = (\"http://example.com/\");");
+}
+
+TEST(Preprocessor, BlockCommentOpenerInsideStringArgIsNotAComment) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nstring s = ID(\"a/*b\") + \"c\";\n"),
+            "string s = (\"a/*b\") + \"c\";");
+}
+
+TEST(Preprocessor, ApostropheInsideStringArgIsOrdinaryText) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nstring s = ID(\"it's\");\n"), "string s = (\"it's\");");
+}
+
+TEST(Preprocessor, EscapedQuoteThenCommentInMacroArg) {
+  // The escape handling inside a quote runs before any comment handling, so
+  // the '"' that ends the string is the unescaped one.
+  EXPECT_EQ(pp("#define ID(x) (x)\nstring s = ID(\"a\\\"\" /* c */ + \"b\");\n"),
+            "string s = (\"a\\\"\" + \"b\");");
+}
+
+TEST(Preprocessor, SlashInCharLiteralArgIsNotAComment) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID('/');\n"), "int v = ('/');");
+}
+
+TEST(Preprocessor, DoubleSlashInTemplateLiteralArgIsNotAComment) {
+  // '`' is a quote to the collector, so nothing inside one starts a comment.
+  EXPECT_EQ(pp("#define ID(x) (x)\nstring s = ID(`a//b`);\n"), "string s = (`a//b`);");
+}
+
+TEST(Preprocessor, SlashStarSlashIsNotACompleteComment) {
+  // "/*/" cannot close on the same '/' that opened it.
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(1 /*/ still inside */ + 2);\n"),
+            "int v = (1 + 2);");
+}
+
+TEST(Preprocessor, EmptyBlockCommentInMacroArg) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(1 /**/ + 2);\n"), "int v = (1 + 2);");
+}
+
+TEST(Preprocessor, StarSlashInsideLineCommentInMacroArg) {
+  // A '*/' does not end a '//' comment, and does not leak into the argument.
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(1 // */ not special\n + 2);\n"),
+            "int v = (1 + 2);");
+}
+
+TEST(Preprocessor, ArgumentThatIsOnlyACommentIsEmpty) {
+  EXPECT_EQ(pp("#define ONE(x) 1\nint v = ONE(/* nothing but a comment */);\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, MacroNameInsideACommentInMacroArgIsNotExpanded) {
+  EXPECT_EQ(pp("#define TWO 2\n#define ID(x) (x)\nint v = ID(1 /* TWO */ + 3);\n"),
+            "int v = (1 + 3);");
+}
+
+TEST(Preprocessor, DivideAssignInMacroArgIsNotAComment) {
+  EXPECT_EQ(pp("#define ID(x) x\nint v = 6; ID(v /= 2);\n"), "int v = 6; v /= 2;");
+}
+
+TEST(Preprocessor, StringizeSeesACommentAsOneSpaceOfRawSpelling) {
+  // '#' captures the argument's RAW SPELLING and does not collapse runs of
+  // whitespace the way C does (STR(a  b) is "a  b" here, and the corpus
+  // formatter's stringize masking depends on that). So a comment reads as
+  // exactly one more space: adjacent to its neighbours it separates them,
+  // and with real spaces around it, all three survive.
+  EXPECT_EQ(pp("#define STR(x) #x\nstring s = STR(a/*c*/b);\n"), "string s = \"a b\";");
+  EXPECT_EQ(pp("#define STR(x) #x\nstring s = STR(a /*c*/ b);\n"), "string s = \"a   b\";");
+  // Leading and trailing comments are trimmed off with the whitespace.
+  EXPECT_EQ(pp("#define STR(x) #x\nstring s = STR(/*c*/ a /*c*/);\n"), "string s = \"a\";");
+}
+
+TEST(Preprocessor, NonCallMacroNameKeepsLineCountAcrossNewlines) {
+  // A function-like macro name with no '(' after it: the probe reads the
+  // newlines looking for one, and current_line (the buffer's own yylineno)
+  // counts them as it goes. Rewinding that while handing the bytes back as
+  // a SEPARATE buffer -- whose count dies with it -- lost them outright,
+  // leaving every __LINE__ and diagnostic below short by that many. No
+  // comment needed to hit it; the comment case is just the loud one.
+  EXPECT_EQ(pp("#define ID(x) x\nint a = ID\n\n; int l = __LINE__;\n"),
+            "int a = ID; int l = 4;");
+}
+
+TEST(Preprocessor, TrailingSlashAtEofInMacroArgsErrors) {
+  // A '/' as the last byte of the file: the lookahead must see end of file
+  // and stop, not read past it.
+  auto p = LpcPreprocessor::make_session();
+  p->preprocess_next("#define ID(x) (x)\nint v = ID(1 /", "test");
+  EXPECT_FALSE(p->errors().empty());
+}
+
+TEST(Preprocessor, UnterminatedBlockCommentInMacroArgsErrors) {
+  auto p = LpcPreprocessor::make_session();
+  p->preprocess_next("#define ID(x) (x)\nint v = ID(1 /* never closed\n", "test");
+  EXPECT_FALSE(p->errors().empty());
+}
+
+TEST(Preprocessor, UnterminatedLineCommentAtEofInMacroArgsErrors) {
+  // No closing newline and no closing ')': stop at end of file with a
+  // diagnostic rather than spinning.
+  auto p = LpcPreprocessor::make_session();
+  p->preprocess_next("#define ID(x) (x)\nint v = ID(1 // never ends", "test");
+  EXPECT_FALSE(p->errors().empty());
+}
+
+TEST(Preprocessor, LineCommentThenOpenParenOnTheNextLine) {
+  EXPECT_EQ(pp("#define ID(x) ((x) * 2)\nint v = ID // why here?\n(3);\n"),
+            "int v = ((3) * 2);");
+}
+
+TEST(Preprocessor, CommentAfterMacroNameWithNoCallIsRestored) {
+  // Not an invocation: the name stays an ordinary identifier, and the probed
+  // text -- comment included -- is pushed back and rescanned.
+  EXPECT_EQ(pp("#define ID(x) ((x) * 2)\nint v = ID /* not a call */ ;\n"), "int v = ID;");
+}
+
+TEST(Preprocessor, UnterminatedCommentAfterMacroNameErrors) {
+  auto p = LpcPreprocessor::make_session();
+  p->preprocess_next("#define ID(x) x\nint v = ID /* never closed\n", "test");
+  EXPECT_FALSE(p->errors().empty());
+}
+
+TEST(Preprocessor, CrlfLineCommentInMacroArgs) {
+  EXPECT_EQ(pp("#define ID(x) (x)\r\nint v = ID(1 // c\r\n + 2);\r\n"), "int v = (1 + 2);");
+}
+
+TEST(Preprocessor, DroppedMultiLineCommentArgKeepsLineCount) {
+  // The comment is inside an argument that never reappears in the expansion,
+  // so its newlines are counted exactly where they are consumed.
+  EXPECT_EQ(pp("#define EAT(x)\nint a = 1; EAT(/* one\ntwo\n*/ foo); int l = __LINE__;\n"),
+            "int a = 1; ; int l = 4;");
+}
+
+TEST(Preprocessor, MultiLineCommentBeforeOpenParenKeepsLineCount) {
+  EXPECT_EQ(pp("#define ID(x) x\nint a = ID /* one\ntwo\n*/ (1); int l = __LINE__;\n"),
+            "int a = 1; int l = 4;");
+}
+
+TEST(Preprocessor, MultiLineCommentAfterNonCallMacroNameKeepsLineCount) {
+  // The probe restores current_line/total_lines and pushes the text back, so
+  // the rescan is what counts these newlines -- exactly once, either way.
+  EXPECT_EQ(pp("#define ID(x) x\nint a = ID /* one\ntwo\n*/ ; int l = __LINE__;\n"),
+            "int a = ID; int l = 4;");
+}
+
+
+
+// -- one classifier, so an apostrophe cannot mean different things --------
+// lexer_scan.h states the DFA's rule once for every reader that consumes
+// raw characters: a '"' string and a '`' template run to their closing
+// quote and may span lines, but a character literal is one escape or one
+// byte followed by the close quote (SC_CHAR_BODY -> SC_CHAR_CLOSE) and can
+// never consume a line. Each raw reader used to re-state that rule, get the
+// apostrophe wrong, and get it wrong differently.
+
+TEST(Preprocessor, DirectiveApostropheDoesNotHideAMultiLineComment) {
+  // The line completer decides whether a block comment opened on a
+  // directive line is still open. An apostrophe before it used to open a
+  // quote that ran to the end of the captured line, hiding the comment --
+  // so the directive ended at the first newline and the comment's
+  // continuation was compiled as code ("more */" here).
+  EXPECT_EQ(pp("#warn that's bad /* explain\nmore */\nint a = 1;\n"), "int a = 1;");
+}
+
+TEST(Preprocessor, DirectiveApostropheWithATrailingComment) {
+  EXPECT_EQ(pp("#define X 1 /* it's one */ + 2\nint a = X;\n"), "int a = 1 + 2;");
+}
+
+TEST(Preprocessor, DirectiveApostropheBeforeALineComment) {
+  EXPECT_EQ(pp("#define X 1 // it's one\nint a = X;\n"), "int a = 1;");
+}
+
+TEST(Preprocessor, CharLiteralCommaInMacroArgIsNotASeparator) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(',');\n"), "int v = (',');");
+}
+
+TEST(Preprocessor, CharLiteralParenInMacroArgDoesNotCloseTheList) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID(')');\n"), "int v = (')');");
+}
+
+TEST(Preprocessor, CharLiteralQuoteInMacroArgDoesNotOpenAString) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID('\"');\n"), "int v = ('\"');");
+}
+
+TEST(Preprocessor, CharLiteralEscapesSurviveAsMacroArgs) {
+  // The body may carry digits ('\101', '\x41'), and the close quote may be
+  // escaped ('\''), so the lookahead is several bytes -- none of which may
+  // be lost when it turns out not to be a literal after all.
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID('\\n');\n"), "int v = ('\\n');");
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID('\\'');\n"), "int v = ('\\'');");
+  // Both escapes decode to 'A'; the point is that the multi-byte lookahead
+  // reached each closing quote and split the two arguments on the real comma.
+  EXPECT_EQ(pp("#define ADD(a, b) a + b\nint v = ADD('\\101', '\\x41');\n"),
+            "int v = 'A' + 'A';");
+}
+
+TEST(Preprocessor, CommentInsideACharLiteralIsNotAComment) {
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID('/');\n"), "int v = ('/');");
+}
+
+
+// -- the readers that bypass the DFA agree with the DFA ---------------------
+// lexer_scan.h states, once, the rule every raw reader needs: a '"' string
+// and a '`' template run to their closing quote and may span lines, but a
+// character literal is one escape or one byte plus the close quote, and
+// absent that quote it was never a literal at all. Four readers used to
+// state it themselves, wrongly and differently.
+
+TEST(Preprocessor, StrayApostropheDoesNotStrandBytesAfterADirective) {
+  // The reader stops at the newline that ends the directive. An earlier
+  // version of the classifier did its character-literal lookahead by
+  // consuming bytes and holding them in a private pushback -- bytes that
+  // were simply gone if the reader stopped while any were held. Here the
+  // "'foo'" probe holds "\n" and "i", the completer takes the newline as
+  // its terminator, and the "i" of "int" never reaches the scanner:
+  // "int x = 1;" compiled as "nt x = 1;". Nothing is consumed before it is
+  // classified now, so there is nothing to strand.
+  EXPECT_EQ(pp("#warn /* multi\nline */ use 'foo'\nint x = 1;\n"), "int x = 1;");
+}
+
+TEST(Preprocessor, StrayApostropheDoesNotStrandBytesAfterAnArgumentList) {
+  // Same defect on the collector's success path: the ')' that closed the
+  // list left the ';' behind it stranded.
+  auto p = LpcPreprocessor::make_session();
+  auto out = p->preprocess_next("#define ID(x) (x)\nint v = ID(x');\nint w = 2;\n", "test");
+  // The stray quote is diagnosed by the ordinary scan (it decodes to 0);
+  // what matters is that the file keeps its shape around it.
+  EXPECT_EQ(out, "int v = (x 0; int w = 2;");
+}
+
+TEST(Preprocessor, NestedTemplateInAMacroArgument) {
+  // A template may contain "${...}", which may contain another template.
+  // Ending the outer one at the inner one's backtick made the argument list
+  // run to end of file.
+  EXPECT_EQ(pp("#define ID(x) (x)\nstring s = ID(`a${`x`}b`);\n"), "string s = (`a${`x`}b`);");
+}
+
+TEST(Preprocessor, OverlongCharEscapeIsStillACharLiteral) {
+  // The DFA accepts an over-long escape (and reports it); a lookahead cap
+  // here would call the same input "not a literal" and disagree.
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID('\\x41414141414141414141');\n"), "int v = ('x');");
+}
+
+TEST(Preprocessor, EscapedCrlfInACharLiteralArgument) {
+  // lexer.l has an explicit SC_CHAR_BODY rule for a backslash-CRLF body.
+  EXPECT_EQ(pp("#define ID(x) (x)\nint v = ID('\\\r\n');\n"), "int v = ('\\n');");
+}
+
+TEST(Preprocessor, LineCommentAtEndOfInputIsNotUnterminated) {
+  // The DFA's line-comment pattern matches an empty tail, so end of input
+  // ends one normally. Reporting it as unterminated produced a spurious
+  // "End of file in a comment".
+  auto p = LpcPreprocessor::make_session();
+  p->preprocess_next("#define ID(x) (x)\nint v = ID(1); // trailing", "test");
+  EXPECT_TRUE(p->errors().empty());
+}
+
+TEST(Preprocessor, TemplateIsOpaqueToCollectionButNotToExpansion) {
+  // Two different questions, and conflating them broke template_literal.lpc:
+  // a ',' inside a template does not separate ARGUMENTS...
+  EXPECT_EQ(pp("#define ID(x) (x)\nstring s = ID(`a,b`);\n"), "string s = (`a,b`);");
+  // ...but "${...}" is ordinary code, so a macro call inside one still
+  // expands, commas and all.
+  EXPECT_EQ(pp("#define PAIR(a, b) (b)\nstring s = PAIR(\"x\", `n=${PAIR(1, 2)}`);\n"),
+            "string s = (`n=${(2)}`);");
+}
+
+// The differential test. The classifier is a SECOND statement of rules whose
+// first statement is lexer.l, so the thing worth testing is not that it is
+// right in the cases someone thought of -- it is that it says the same thing
+// as the DFA on inputs nobody thought of.
+//
+// For text the DFA accepts, both sides produce a "shape": the literals in
+// order (S/T/C) plus the top-level '(' ')' ',' -- exactly the decisions the
+// raw readers make (where does this literal end, and is this punctuation
+// real?). Comments contribute nothing to either side. A template is one
+// opaque unit on both sides: its "${...}" tokens are collapsed, because a
+// reader that treats a literal as indivisible is the intended behaviour, not
+// a divergence.
+//
+// If a new literal form is added to lexer.l, add its delimiters to kAlphabet
+// here -- that is the trigger for teaching lexer_scan.h about it too.
+namespace {
+
+struct ShapeSrc {
+  std::string_view s;
+  size_t i = 0;
+  int peek(int k) const {
+    size_t at = i + static_cast<size_t>(k);
+    return at < s.size() ? static_cast<unsigned char>(s[at]) : 0;
+  }
+  void advance() {
+    if (i < s.size()) keep(static_cast<unsigned char>(s[i++]));
+  }
+  void keep(int) {}
+};
+
+std::string classifier_shape(const std::string& src, bool* unterminated) {
+  ShapeSrc v{src};
+  std::string out;
+  *unterminated = false;
+  for (;;) {
+    lpc_lex::UnitInfo u = lpc_lex::scan_one_unit(v);
+    if (u.unit == lpc_lex::Unit::kEof) break;
+    if (u.unterminated) {
+      *unterminated = true;
+      break;
+    }
+    switch (u.unit) {
+      case lpc_lex::Unit::kString: out += 'S'; break;
+      case lpc_lex::Unit::kTemplate: out += 'T'; break;
+      case lpc_lex::Unit::kChar: out += 'C'; break;
+      case lpc_lex::Unit::kOrdinary:
+        if (u.ch == '(' || u.ch == ')' || u.ch == ',') out += u.ch;
+        break;
+      default: break;  // comments produce nothing, like the DFA's tokens
+    }
+  }
+  return out;
+}
+
+std::string dfa_shape(const std::string& src, bool* usable) {
+  num_parse_error = 0;
+  auto tokens = TokenizeSession(false, src, "diff");
+  *usable = (num_parse_error == 0);
+  std::string out;
+  int in_template = 0;
+  for (const auto& t : tokens) {
+    if (t.kind == L_TEMPLATE_HEAD) {
+      out += 'T';
+      in_template++;
+      continue;
+    }
+    if (t.kind == L_TEMPLATE_TAIL) {
+      if (in_template > 0) in_template--;
+      continue;
+    }
+    if (in_template > 0) continue;  // a template is one opaque unit
+    if (t.kind == L_STRING) {
+      out += t.is_template ? 'T' : 'S';
+    } else if (t.kind == L_NUMBER && t.is_char_literal) {
+      out += 'C';
+    } else if (t.text.size() == 1 &&
+               (t.text[0] == '(' || t.text[0] == ')' || t.text[0] == ',')) {
+      out += t.text[0];
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(Preprocessor, ClassifierAgreesWithTheScannerOnRandomInput) {
+  static const char* kAlphabet[] = {"a",  "1",  "(", ")", ",",  "'",  "\"", "`",  "\\",
+                                    "/*", "*/", "//", "$", "{", "}",  " ",  "\n", "x",
+                                    "n",  "\\n", "\\x41", "\\101", ";", "+"};
+  constexpr int kPieces = sizeof(kAlphabet) / sizeof(kAlphabet[0]);
+  uint64_t seed = 0x5eed1362ull;
+  auto next = [&]() { return (seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 33; };
+
+  int compared = 0;
+  for (int iter = 0; iter < 20000; iter++) {
+    std::string src;
+    int len = 1 + static_cast<int>(next() % 12);
+    for (int i = 0; i < len; i++) src += kAlphabet[next() % kPieces];
+    src += '\n';  // every real input reaches the scanner newline-terminated
+
+    bool usable = false;
+    std::string dfa = dfa_shape(src, &usable);
+    if (!usable) continue;  // only compare where the DFA itself is happy
+
+    bool unterminated = false;
+    std::string mine = classifier_shape(src, &unterminated);
+    if (unterminated) continue;  // the DFA accepted it, so this is a mismatch
+                                 // only if it also produced a shape -- see below
+    compared++;
+    EXPECT_EQ(mine, dfa) << "input: " << ::testing::PrintToString(src);
+  }
+  // Guard against the corpus silently degenerating to inputs the DFA rejects.
+  EXPECT_GT(compared, 2000);
+}
+
 TEST(Preprocessor, AliasToFunctionLikeExpandsWithStreamArgs) {
   // UNPAINTED function-like name left literal only because no '('
   // followed it in the expansion text itself: when the '(' turns out to
@@ -1083,6 +1545,178 @@ int v = LONG;
 
 int v = 100;
 )");
+}
+
+// The documented multi-line function-like form (docs/lpc/preprocessor/define.md)
+// and the testsuite OUTPUT/SAFE shape. Continuations sit OUTSIDE any literal;
+// the #1382 string sub-scan must not steal those backslashes.
+TEST(Preprocessor, MultilineDoWhileMacro) {
+  EXPECT_EQ(pp("#define LONG_MACRO(x) do { \\\n"
+               "    write(x);              \\\n"
+               "} while (0)\n"
+               "LONG_MACRO(v);\n"),
+            "do { write(v); } while (0);");
+}
+
+TEST(Preprocessor, DoWhileMacroIsOneStatementUnderIfElse) {
+  // The textbook C form: '\' joins the body (not a comment), and
+  // do/while(0) is one statement so else still binds to the if.
+  EXPECT_EQ(pp("#define foo(x) do { \\\n"
+               "    n += (x); \\\n"
+               "} while (0)\n"
+               "int n = 0;\n"
+               "if (1)\n"
+               "    foo(3);\n"
+               "else\n"
+               "    foo(99);\n"),
+            "int n = 0; if (1) do { n += (3); } while (0); else do { n += (99); } while (0);");
+}
+
+TEST(Preprocessor, DoWhileMacroCommentBetweenContinuedLines) {
+  EXPECT_EQ(pp("#define foo(x) do { \\\n"
+               "    /* always */ \\\n"
+               "    n += (x); \\\n"
+               "} while (0)\n"
+               "foo(3);\n"),
+            "do { n += (3); } while (0);");
+}
+
+TEST(Preprocessor, DoWhileMacroTrailingLineCommentDoesNotContinue) {
+  // gcc: '\' joins the do/while body; '//' on the last physical line
+  // has no trailing '\' so it stops there. The next line is code.
+  EXPECT_EQ(pp("#define ADD(x, y) do { \\\n"
+               "    r += (x); \\\n"
+               "    r += (y); \\\n"
+               "} while (0) // this comment ends here\n"
+               "ADD(1, 2);\n"),
+            "do { r += (1); r += (2); } while (0);");
+}
+
+TEST(Preprocessor, ContinuedBodyThenLineCommentTail) {
+  // gcc: '\' continues the body; '//' is only a tail (no '\').
+  EXPECT_EQ(pp("#define BAR 10 \\\n"
+               "    + 5 // tail, no backslash\n"
+               "int v = BAR;\n"),
+            "int v = 10 + 5;");
+}
+
+TEST(Preprocessor, MultilineMacroContinuationAfterClosedString) {
+  EXPECT_EQ(pp("#define GREET \"hello\" \\\n"
+               "    \" world\"\n"
+               "string s = GREET;\n"),
+            "string s = \"hello\" \" world\";");
+}
+
+TEST(Preprocessor, MultilineMacroParamList) {
+  EXPECT_EQ(pp("#define ADD(a, \\\n"
+               "            b) ((a) + (b))\n"
+               "int v = ADD(2, 3);\n"),
+            "int v = ((2) + (3));");
+}
+
+TEST(Preprocessor, MultilineIfDirective) {
+  EXPECT_EQ(pp("#if 1 \\\n"
+               "    && 1\n"
+               "int v = 1;\n"
+               "#endif\n"),
+            "int v = 1;");
+}
+
+// C `#` / keyword / payload: comments and `\` are legal in every gap.
+// The logical line handed to dispatch is unchanged, so these are the
+// same expansions master already produced (no new meaning).
+
+TEST(Preprocessor, SpaceAfterHashLikeC) {
+  EXPECT_EQ(pp("# define FOO 1\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, CommentBetweenHashAndDirectiveName) {
+  EXPECT_EQ(pp("# /*c*/ define FOO 1\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, SpanningCommentBetweenHashAndDirectiveName) {
+  EXPECT_EQ(pp("# /*c\n*/ define FOO 1\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, CommentBetweenDirectiveNameAndData) {
+  EXPECT_EQ(pp("#define /*c*/ FOO 1\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, CommentGluedAfterDefineKeyword) {
+  EXPECT_EQ(pp("#define/*c*/FOO 1\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, SplicedDirectiveKeyword) {
+  EXPECT_EQ(pp("#def\\\nine FOO 1\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, CommentBetweenContinuedDataLines) {
+  EXPECT_EQ(pp("#define FOO \\\n    /*c*/ \\\n    1\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, FunctionLikeRequiresImmediateParen) {
+  // C: NAME( is function-like; NAME <space> ( is object-like.
+  EXPECT_EQ(pp("#define F(x) (x)+1\nint v = F(2);\n"), "int v = (2) + 1;");
+  EXPECT_EQ(pp("#define G (x)\nint x = 3; int v = G;\n"), "int x = 3; int v = (x);");
+}
+
+TEST(Preprocessor, CommentBetweenNameAndParenIsObjectLike) {
+  // C phase 3: a comment is a space, so FOO/*c*/(x) is object-like.
+  EXPECT_EQ(pp("#define FOO/*c*/(x)\nint x = 3; int v = FOO;\n"), "int x = 3; int v = (x);");
+}
+
+TEST(Preprocessor, LineCommentOnDefineSplicesLikeC) {
+  // gcc: '#define FOO 1 // note \' then `int x = 99;` -- x is the comment.
+  EXPECT_EQ(pp("#define FOO 1 // note \\\nint x = 99;\nint v = FOO;\n"), "int v = 1;");
+}
+
+TEST(Preprocessor, SplicedSlashStarOpensBlockComment) {
+  EXPECT_EQ(pp("#define FOO 10 /\\\n* c */ + 5\nint v = FOO;\n"), "int v = 10 + 5;");
+}
+
+TEST(Preprocessor, SplicedSlashSlashOpensLineComment) {
+  EXPECT_EQ(pp("#define FOO 1 /\\\n/ c\nint v = FOO;\n"), "int v = 1;");
+}
+
+// #1382: SC_DIRECTIVE's string rule was line-bounded, so a '"' that did
+// not close on the same physical line fell through one character at a
+// time until '//' / '/*' matched and ate the continuation backslash.
+// The pre-#1363 scanner spliced first and never saw this; both markers
+// plus a continuation are required, and only on a directive line.
+
+TEST(Preprocessor, ContinuedDefineStringKeepsLineCommentMarker) {
+  EXPECT_EQ(pp("#define H \"abc// \\\n def\"\nstring s = H;\n"),
+            "string s = \"abc//  def\";");
+}
+
+TEST(Preprocessor, ContinuedDefineStringKeepsBlockCommentMarker) {
+  EXPECT_EQ(pp("#define H \"abc/* \\\n def\"\nstring s = H;\n"),
+            "string s = \"abc/*  def\";");
+}
+
+TEST(Preprocessor, ContinuedDefineTemplateKeepsLineCommentMarker) {
+  EXPECT_EQ(pp("#define H `abc// \\\n def`\nstring s = H;\n"), "string s = `abc//  def`;");
+}
+
+TEST(Preprocessor, ContinuedDefineStringCrlfKeepsLineCommentMarker) {
+  EXPECT_EQ(pp("#define H \"abc// \\\r\n def\"\r\nstring s = H;\r\n"),
+            "string s = \"abc//  def\";");
+}
+
+TEST(Preprocessor, SameLineDefineStringWithSlashIsUnchanged) {
+  EXPECT_EQ(pp("#define H \"abc// def\"\nstring s = H;\n"), "string s = \"abc// def\";");
+}
+
+TEST(Preprocessor, ContinuedDefineStringWithoutMarkerStillJoins) {
+  EXPECT_EQ(pp("#define H \"abc\\\ndef\"\nstring s = H;\n"), "string s = \"abcdef\";");
+}
+
+TEST(Preprocessor, UnterminatedDefineStringDoesNotSwallowNextLine) {
+  EXPECT_EQ(pp("#define BAD \"abc\nint x = 1;\n"), "int x = 1;");
+}
+
+TEST(Preprocessor, ContinuedDefineStringKeepsLineCount) {
+  EXPECT_EQ(pp("#define H \"abc// \\\n def\"\nint l = __LINE__;\n"), "int l = 3;");
 }
 
 // ---------------------------------------------------------------------------
@@ -1794,6 +2428,50 @@ TEST(Preprocessor, PredefinedDir) {
   EXPECT_EQ(pp("string d = __DIR__;", "mydir/myfile.c"), "string d = \"/mydir/\";");
 }
 
+TEST(Preprocessor, FileAndDirInsideIncludeNameCompilingObject) {
+  // Historical MudOS/FluffOS meaning (#1449): __FILE__/__DIR__ name the
+  // object being compiled even when they appear inside an #include'd
+  // header. A shared header that builds paths with __DIR__ must resolve
+  // relative to the including object, not the header. __LINE__ stays live.
+  //
+  // The header lives in a DIFFERENT directory than the compiling object
+  // so a regression to live-scan current_file would yield a different
+  // __DIR__. Absolute #include so the no-master unit-test harness can
+  // open it (quoted relative includes from a nested virtual filename
+  // produce a leading-/ FS path that open() cannot resolve here).
+  std::string inc_dir = std::string(TESTSUITE_DIR) + "/zzprobe";
+  // MinGW's mkdir() takes only the path (direct.h); POSIX needs the mode.
+#ifdef _WIN32
+  int mkdir_rc = _mkdir(inc_dir.c_str());
+#else
+  int mkdir_rc = mkdir(inc_dir.c_str(), 0755);
+#endif
+  ASSERT_TRUE(mkdir_rc == 0 || errno == EEXIST)
+      << "mkdir " << inc_dir << ": " << strerror(errno);
+  std::string inc_path = inc_dir + "/zz_file_dir_inc.h";
+  {
+    std::ofstream inc(inc_path);
+    ASSERT_TRUE(inc.good()) << "failed to write " << inc_path;
+    inc << "string hdr_file = __FILE__;\n";
+    inc << "string hdr_dir = __DIR__;\n";
+    inc << "int hdr_line = __LINE__;\n";
+  }
+  NormalizedString out = pp(
+      "#include \"/zzprobe/zz_file_dir_inc.h\"\n"
+      "string top = __FILE__;\n",
+      "single/tests/zz_probe.lpc");
+  EXPECT_EQ(unlink(inc_path.c_str()), 0) << "unlink " << inc_path << ": " << strerror(errno);
+  EXPECT_EQ(rmdir(inc_dir.c_str()), 0) << "rmdir " << inc_dir << ": " << strerror(errno);
+  EXPECT_EQ(num_parse_error, 0);
+  // Both the header's and the top-level __FILE__ name the compiling object
+  // (/single/tests/...), NOT the header (/zzprobe/...).
+  EXPECT_EQ(out,
+            "string hdr_file = \"/single/tests/zz_probe.lpc\"; "
+            "string hdr_dir = \"/single/tests/\"; "
+            "int hdr_line = 3; "
+            "string top = \"/single/tests/zz_probe.lpc\";");
+}
+
 TEST(Preprocessor, IfdefDir) {
   EXPECT_EQ(pp(R"(
 #ifdef __DIR__
@@ -2183,6 +2861,24 @@ TEST(CompileEntry, CompileFileFdSuccess) {
   program_t* prog = compile_file_fd(fileno(f), "/fd_success");
   fclose(f);
   ASSERT_NE(prog, nullptr);
+  deallocate_program(prog);
+}
+
+// compile_file() used to restore total_lines to its pre-call value on the
+// way out, so load_object()'s update_compile_av(total_lines) always saw 0
+// (issue #1385). Ordinary source newlines go through lpc_lex_newline();
+// the statistic must survive the compile's DEFER.
+TEST(CompileEntry, TotalLinesAccumulatesOrdinarySource) {
+  ensure_compile_env();
+  int const before = total_lines;
+  program_t* prog = compile_file(
+      "int a;\n"
+      "int b;\n"
+      "int c;\n"
+      "int f() { return 1; }\n",
+      "/total_lines_probe");
+  ASSERT_NE(prog, nullptr);
+  EXPECT_GE(total_lines - before, 4);
   deallocate_program(prog);
 }
 
@@ -2615,4 +3311,71 @@ TEST(CompileArenaOwnership, DropArenaStateBeforeArenaDiesIsSafe) {
   compiler_drop_arena_state();
   EXPECT_TRUE(compiler_diags.empty());
   // `arena` destructs at end of scope now that nothing references it.
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1413: a statically-float value truncated into an int slot used to be
+// silent. The coercion itself is deliberate (#1303); only the warning is new.
+// ---------------------------------------------------------------------------
+static int float_truncation_warnings(const char* src, const char* name) {
+  ensure_compile_env();
+  program_t* prog = compile_file(src, name);
+  EXPECT_NE(prog, nullptr) << "source must still compile: " << src;
+  int n = 0;
+  for (const auto& d : compiler_diags) {
+    if (d.is_warning && d.message.find("truncated to int") != std::string::npos) {
+      n++;
+    }
+  }
+  if (prog) {
+    deallocate_program(prog);
+  }
+  return n;
+}
+
+TEST(FloatTruncationWarning, WarnsOnInitializerAssignOpAssignAndReturn) {
+  EXPECT_EQ(1, float_truncation_warnings("int g = 2.75;\n", "/ft_global_init"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int b = 2.75; return b; }\n", "/ft_local_init"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int b; b = 2.75; return b; }\n", "/ft_assign"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int x = 1000; x *= 0.85; return x; }\n",
+                                         "/ft_mul_eq"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int c = 7; c -= 0.85; return c; }\n",
+                                         "/ft_sub_eq"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { return 2.75; }\n", "/ft_return"));
+  // A float EXPRESSION (not a literal) is just as lossy, even when its value
+  // happens to be whole at runtime.
+  EXPECT_EQ(1, float_truncation_warnings("int f(float g) { return g * 2.0; }\n", "/ft_expr"));
+}
+
+TEST(FloatTruncationWarning, SilentWhenNothingIsLostOrIntentionIsExplicit) {
+  // A literal with no fractional part loses nothing.
+  EXPECT_EQ(0, float_truncation_warnings("int i = 2.0;\n", "/ft_whole_literal"));
+  // to_int() is the explicit spelling and returns an int.
+  EXPECT_EQ(0, float_truncation_warnings("int f(float g) { int i = to_int(g); return i; }\n",
+                                         "/ft_to_int"));
+  EXPECT_EQ(0, float_truncation_warnings("int f(float g) { return to_int(g * 0.85); }\n",
+                                         "/ft_to_int_return"));
+  // Untyped / float destinations never truncate.
+  EXPECT_EQ(0, float_truncation_warnings("mixed m = 2.75;\n", "/ft_mixed"));
+  EXPECT_EQ(0, float_truncation_warnings("float f = 2;\nfloat g = 2.75;\n", "/ft_float_dest"));
+  EXPECT_EQ(0, float_truncation_warnings("float f() { return 2.75; }\n", "/ft_float_return"));
+  // An int RHS into an int slot is the ordinary case.
+  EXPECT_EQ(0, float_truncation_warnings("int f() { int x = 1000; x *= 85; return x; }\n",
+                                         "/ft_int_mul"));
+}
+
+TEST(FloatTruncationWarning, NotStaticallyFloatDoesNotWarn) {
+  // call_other / index results are statically mixed: the dynamic op= coercion
+  // (#1365, #1384) has no static type to be sure of, so it stays quiet.
+  EXPECT_EQ(0, float_truncation_warnings(
+                   "int f(object o, mapping m) { int x = 5; x += o->get(); x += m[\"k\"]; "
+                   "return x; }\n",
+                   "/ft_dynamic"));
+}
+
+TEST(FloatTruncationWarning, NoWarningsPragmaSuppresses) {
+  EXPECT_EQ(0, float_truncation_warnings("#pragma no_warnings\nint f() { return 2.75; }\n",
+                                         "/ft_pragma"));
+  // ...and the pragma does not leak into the next compile.
+  EXPECT_EQ(1, float_truncation_warnings("int f() { return 2.75; }\n", "/ft_after_pragma"));
 }

@@ -1,6 +1,8 @@
 #include "base/std.h"
 
+#include "vm/internal/hooks.h"
 #include "vm/internal/base/interpret.h"
+#include "vm/internal/base/vm_stack.h"
 
 #include <algorithm>
 #include <functional>
@@ -53,18 +55,129 @@ static const char* get_arg(int, int);
 extern inline const char* access_to_name(int /*mode*/);
 extern inline const char* origin_to_name(int /*origin*/);
 
+struct codepoint_lvalue_t {
+  int32_t index;
+  svalue_t* owner;
+  std::unique_ptr<EGCSmartIterator> iter;
+};
+
+struct range_lvalue_t {
+  size_t ind1, ind2, size;
+  svalue_t* owner;
+  uint32_t type; /* owner's type when the lvalue was pushed */
+};
+
+/* A range lvalue records its indices against the owner's size at push time.
+ * `x[a..b] &&= rhs` runs arbitrary LPC between the push and the store, and
+ * an rhs that shrinks or retypes the owner (`a = ({1})`) left the store
+ * copying with the stale indices -- a heap-buffer-overflow, pre-existing.
+ * Re-validate before writing; same type and size keeps the indices in
+ * bounds (and the byte offsets of a string on its old character
+ * boundaries is the most a same-length replacement can disturb). */
+static void check_range_lvalue_target(const range_lvalue_t* box) {
+  const svalue_t* owner = box->owner;
+  size_t cur;
+  switch (owner->type) {
+    case T_ARRAY:
+      cur = owner->u.arr->size;
+      break;
+    case T_STRING:
+      cur = SVALUE_STRLEN(owner);
+      break;
+    case T_BUFFER:
+      cur = owner->u.buf->size;
+      break;
+    default:
+      cur = static_cast<size_t>(-1);
+      break;
+  }
+  if (owner->type != box->type || cur != box->size) {
+    error("The value indexed by a range lvalue changed before the assignment.\n");
+  }
+}
+
 template <typename F>
-void assign_lvalue_codepoint(F&& func);
+void assign_lvalue_codepoint(svalue_t* lval, F&& func);
+void assign_lvalue_range(svalue_t* lval, svalue_t* from);
+
+/* Materialize x[a..b] as an rvalue (the slice). Used by ||= / &&= / ??=
+ * when the dest is already "truthy" and we keep the current value.
+ * Must not bit-copy the heap box -- that double-frees it. */
+static void copy_range_lvalue_as_rvalue(svalue_t* dest, svalue_t* range_slot) {
+  range_lvalue_t* box = range_slot->u.range_lv;
+  svalue_t* owner = box->owner;
+  int ind1 = static_cast<int>(box->ind1);
+  int ind2 = static_cast<int>(box->ind2);
+  dest->subtype = 0;
+  switch (owner->type) {
+    case T_ARRAY: {
+      owner->u.arr->ref++;
+      dest->type = T_ARRAY;
+      dest->u.arr = slice_array(owner->u.arr, ind1, ind2 - 1);
+      break;
+    }
+    case T_STRING: {
+      int n = ind2 - ind1;
+      if (n < 0) {
+        n = 0;
+      }
+      char* tmp = new_string(n, "copy_range_lvalue_as_rvalue");
+      memcpy(tmp, owner->u.string + ind1, n);
+      tmp[n] = '\0';
+      dest->type = T_STRING;
+      dest->subtype = STRING_MALLOC;
+      dest->u.string = tmp;
+      break;
+    }
+    case T_BUFFER: {
+      int n = ind2 - ind1;
+      if (n < 0) {
+        n = 0;
+      }
+      buffer_t* b = allocate_buffer(n);
+      memcpy(b->item, owner->u.buf->item + ind1, n);
+      dest->type = T_BUFFER;
+      dest->u.buf = b;
+      break;
+    }
+    default:
+      error("Range lvalue on illegal type\n");
+  }
+}
 
 static inline void replace_lvalue_with_value_on_stack(svalue_t* slot, const char* where) {
   svalue_t tmp;
   tmp.type = T_NUMBER;
   tmp.subtype = 0;
   tmp.u.number = 0;
-  assign_svalue_no_free(&tmp, slot->u.lvalue);
+  svalue_t* target = lvalue_target(slot);
+  if (target->type == T_LVALUE_BYTE) {
+    tmp.u.number = *target->u.lvalue_byte;
+  } else if (target->type == T_LVALUE_CODEPOINT && target->u.cp_lv) {
+    codepoint_lvalue_t* cp = target->u.cp_lv;
+    tmp.u.number =
+        u8_egc_index_as_single_codepoint(cp->owner->u.string, SVALUE_STRLEN(cp->owner), cp->index);
+  } else if (target->type == T_LVALUE_RANGE && target->u.range_lv) {
+    copy_range_lvalue_as_rvalue(&tmp, target);
+  } else if (is_indexed_lvalue(target)) {
+    error("Illegal lhs to ||= / &&= / ??=\n");
+  } else {
+    assign_svalue_no_free(&tmp, target);
+  }
   free_svalue(slot, where);
   assign_svalue_no_free(slot, &tmp);
   free_svalue(&tmp, where);
+}
+
+/* The "is it false" test of ||= / &&= on the slot an lvalue names. A buffer
+ * byte lvalue is a T_LVALUE_BYTE, not a number, so the bare number check
+ * read every byte -- 0 included -- as true and `b[i] ||= v` never assigned.
+ * (A string character is never 0, so its lvalue rightly reads as true.) */
+static inline bool logical_lvalue_is_false(const svalue_t* lval) {
+  if (lval->type == T_LVALUE_BYTE) {
+    return *lval->u.lvalue_byte == 0;
+  }
+  return (lval->type == T_NUMBER && !lval->u.number) || (lval->type == T_REAL && !lval->u.real);
 }
 
 static inline void assign_value_to_lvalue(svalue_t* lval, svalue_t* value, const char* where) {
@@ -85,14 +198,14 @@ static inline void assign_value_to_lvalue(svalue_t* lval, svalue_t* value, const
       break;
     }
     case T_LVALUE_RANGE:
-      assign_lvalue_range(value);
+      assign_lvalue_range(lval, value);
       break;
     case T_LVALUE_CODEPOINT: {
       if (value->type != T_NUMBER) {
         error("Illegal rhs to char lvalue\n");
       }
-      UChar32 newc = value->u.number;
-      assign_lvalue_codepoint([=](UChar32 /*unused*/) { return newc; });
+      LPC_INT const newc = value->u.number;
+      assign_lvalue_codepoint(lval, [=](UChar32 /*unused*/) { return newc; });
       break;
     }
     default:
@@ -138,45 +251,59 @@ svalue_t* sp;
 
 int function_index_offset; /* Needed for inheritance */
 int variable_index_offset; /* Needed for inheritance */
-int st_num_arg;
 
 // For safety, we leave some buffer in before and after the space.
+// Non-const: the hook stack switches these for contained handlers.
 static svalue_t _stack[10 + CFG_EVALUATOR_STACK_SIZE + 10];
-static svalue_t* const start_of_stack = &_stack[10];
-svalue_t* const end_of_stack = start_of_stack + CFG_EVALUATOR_STACK_SIZE;
+svalue_t* start_of_stack = &_stack[10];
+svalue_t* end_of_stack = start_of_stack + CFG_EVALUATOR_STACK_SIZE;
 
 /* Used to throw an error to a catch */
 svalue_t catch_value = {T_NUMBER};
 
 // For safety, we leave some buffer in before and after the space.
 control_stack_t _control_stack[5 + CFG_MAX_CALL_DEPTH + 5];
-control_stack_t* const control_stack = &_control_stack[5];
+control_stack_t* control_stack = &_control_stack[5];
+control_stack_t* control_stack_last = &_control_stack[5 + CFG_MAX_CALL_DEPTH - 1];
 control_stack_t* csp; /* Points to last element pushed */
 
 int too_deep_error = 0, max_eval_error = 0;
 
 ref_t* global_ref_list = nullptr;
 
-void kill_ref(ref_t* ref) {
-  if (ref->sv.type == T_MAPPING && (ref->sv.u.map->count & MAP_LOCKED)) {
-    ref_t* r = global_ref_list;
+/* Does ref r hold (and so lock) mapping m, in sv or parent_sv? */
+static bool ref_locks_mapping(ref_t* r, mapping_t* m) {
+  /* the type checks matter: refs whose sv is not a mapping (foreach loop
+   * refs, killed refs) carry unrelated or uninitialized u data that could
+   * alias this mapping's address */
+  return (r->sv.type == T_MAPPING && r->sv.u.map == m) ||
+         (r->parent_sv.type == T_MAPPING && r->parent_sv.u.map == m);
+}
 
-    /* if some other ref references this mapping, it needs to remain
-       locked.  Skip the ref being killed: it is still linked into
-       global_ref_list at this point, so matching it would wrongly keep
-       the mapping locked and leak its deferred nodes. */
-    while (r) {
-      /* the type check matters: refs whose sv is not a mapping (foreach
-       * loop refs, killed refs) carry unrelated or uninitialized u data
-       * that could alias this mapping's address */
-      if (r != ref && r->sv.type == T_MAPPING && r->sv.u.map == ref->sv.u.map) {
-        break;
-      }
-      r = r->next;
+/* Unlock m unless some ref other than `self` still holds it. Skip the ref
+ * being killed: it is still linked into global_ref_list at this point, so
+ * matching it would wrongly keep the mapping locked and leak its deferred
+ * nodes. */
+static void unlock_mapping_unless_held(ref_t* self, mapping_t* m) {
+  if (!(m->count & MAP_LOCKED)) {
+    return;
+  }
+  for (ref_t* r = global_ref_list; r; r = r->next) {
+    if (r != self && ref_locks_mapping(r, m)) {
+      return;
     }
-    if (!r) {
-      unlock_mapping(ref->sv.u.map);
-    }
+  }
+  /* self may hold m in both slots; only unlock once */
+  unlock_mapping(m);
+}
+
+void kill_ref(ref_t* ref) {
+  if (ref->sv.type == T_MAPPING) {
+    unlock_mapping_unless_held(ref, ref->sv.u.map);
+  }
+  if (ref->parent_sv.type == T_MAPPING &&
+      !(ref->sv.type == T_MAPPING && ref->sv.u.map == ref->parent_sv.u.map)) {
+    unlock_mapping_unless_held(ref, ref->parent_sv.u.map);
   }
   /* Release the ref's own sv unconditionally: a foreach mapping ref
    * carries its counted mapping there even while lvalue is still null
@@ -184,13 +311,23 @@ void kill_ref(ref_t* ref) {
    * counted owner (F_MAKE_REF, lvalue set) or an uncounted tag
    * (T_NUMBER / T_LVALUE_BYTE) for which this is a no-op. */
   free_svalue(&ref->sv, "kill_ref");
-  /* Clear the stale tag: when the last T_REF svalue holding this ref_t is
+  /* F_MAKE_REF of s[i] / b[i] parks the box here so sv can still hold
+   * the container. */
+  free_svalue(&ref->index_sv, "kill_ref");
+  free_svalue(&ref->parent_sv, "kill_ref");
+  /* Clear the stale tags: when the last T_REF svalue holding this ref_t is
    * later freed, free_svalue() re-enters kill_ref, and the MAP_LOCKED
    * check above must not re-read the (possibly already deallocated)
    * mapping through ref->sv. */
   ref->sv.type = T_NUMBER;
   ref->sv.subtype = 0;
   ref->sv.u.number = 0;
+  ref->index_sv.type = T_NUMBER;
+  ref->index_sv.subtype = 0;
+  ref->index_sv.u.number = 0;
+  ref->parent_sv.type = T_NUMBER;
+  ref->parent_sv.subtype = 0;
+  ref->parent_sv.u.number = 0;
   if (ref->next) {
     ref->next->prev = ref->prev;
   }
@@ -222,8 +359,16 @@ ref_t* make_ref(void) {
   global_ref_list = ref;
   ref->csp = csp;
   ref->ref = 1;
-  ref->codepoint_owner = nullptr;
-  ref->codepoint_index = 0;
+  ref->lvalue = nullptr;
+  ref->sv.type = T_NUMBER;
+  ref->sv.subtype = 0;
+  ref->sv.u.number = 0;
+  ref->index_sv.type = T_NUMBER;
+  ref->index_sv.subtype = 0;
+  ref->index_sv.u.number = 0;
+  ref->parent_sv.type = T_NUMBER;
+  ref->parent_sv.subtype = 0;
+  ref->parent_sv.u.number = 0;
   return ref;
 }
 
@@ -360,7 +505,7 @@ int validate_shadowing(object_t* ob) {
 
   push_object(ob);
   ret = apply_master_ob(APPLY_VALID_SHADOW, 1);
-  if (!(ob->flags & O_DESTRUCTED) && MASTER_APPROVED(ret, "valid_shadow")) {
+  if (!(ob->flags & O_DESTRUCTED) && master_approved(ret, "valid_shadow")) {
     return 1;
   }
   return 0;
@@ -478,8 +623,7 @@ void unlink_string_svalue(svalue_t* s) {
   }
 }
 
-void process_efun_callback(int narg, function_to_call_t* ftc, int f) {
-  int argc = st_num_arg;
+void process_efun_callback(int narg, function_to_call_t* ftc, int f, int argc) {
   svalue_t* arg = sp - argc + 1 + narg;
 
   if (arg->type == T_FUNCTION) {
@@ -585,6 +729,12 @@ void transfer_push_some_svalues(svalue_t* v, int num) {
   sp += num;
 }
 
+void transfer_pop_some_svalues(svalue_t* dest, int num) {
+  DEBUG_CHECK(sp - num + 1 < start_of_stack, "transfer_pop_some_svalues: stack underflow.\n");
+  memcpy(dest, sp - num + 1, num * sizeof(svalue_t));
+  sp -= num;
+}
+
 /*
  * Pop the top-most value of the stack.
  * Don't do this if it is a value that will be used afterwards, as the
@@ -595,45 +745,116 @@ void pop_stack() {
   free_svalue(sp--, "pop_stack");
 }
 
-svalue_t global_lvalue_byte = {T_LVALUE_BYTE};
-
 int lv_owner_type;
 refed_t* lv_owner;
 const char* lv_owner_str;
+int lv_parent_type;
+refed_t* lv_parent;
 
-// LVALUE points to an character(codepoint) in string
-static struct {
-  int32_t index;
-  svalue_t* owner;
-  std::unique_ptr<EGCSmartIterator> iter;
-} global_lvalue_codepoint;
-static svalue_t global_lvalue_codepoint_sv = {T_LVALUE_CODEPOINT};
+/* A class or mapping that F_MEMBER_LVALUE / F_MAP_MEMBER_LVALUE took the
+ * LAST reference to -- a container a function returned, or a local whose
+ * last use the optimizer turned into F_TRANSFER_LOCAL. The lvalue they push
+ * points into it, so it cannot be freed there (that was a heap use-after-
+ * free), and the shapes that go on to push_indexed_lvalue() /
+ * push_lvalue_range() / F_MAKE_REF have no later point that owns it (that
+ * was a leak). It is parked here instead, owning that one reference, and
+ * released when the next temporary is parked. By then the store through the
+ * previous one has finished: an ordinary or compound store evaluates its
+ * right-hand side and index expressions before its own member lvalue; a
+ * `ref` argument keeps its container alive through F_MAKE_REF's own
+ * reference; and ||= / &&= / ??=, which DO run LPC between pushing the
+ * lvalue and storing, take their own reference first
+ * (push_logical_assign_keepalive). A parked temporary, and whatever it
+ * holds, stays alive until the next one is parked -- one value at most. */
+static svalue_t parked_lvalue_owner = {T_NUMBER};
 
-/* Aim the shared string-char lvalue (global_lvalue_codepoint /
- * global_lvalue_codepoint_sv) at EGC #ind of *owner, a T_STRING svalue.
- * The character must be indexable as a single codepoint -- the same rule
- * as s[i] -- or this errors cleanly. Every consumer of the lvalue (=, ++,
- * --, +=, -=) then writes through assign_lvalue_codepoint(), so string
- * index lvalues and foreach ref loop variables share one arming and one
- * assignment path. */
-static void aim_lvalue_codepoint(svalue_t* owner, int32_t ind) {
+static void park_lvalue_owner(int type, refed_t* owner) {
+  free_svalue(&parked_lvalue_owner, "park_lvalue_owner");
+  parked_lvalue_owner.type = type;
+  parked_lvalue_owner.subtype = 0;
+  parked_lvalue_owner.u.refed = owner;
+}
+
+void release_parked_lvalue_owner() {
+  free_svalue(&parked_lvalue_owner, "release_parked_lvalue_owner");
+  parked_lvalue_owner = const0;
+}
+
+/* ||=, &&= and ??= keep their lvalue on the stack while the right-hand side
+ * -- arbitrary LPC -- runs, and only then store through it. If that LPC drops
+ * the last reference to the container the lvalue points into (`ga[0] ||=
+ * drop()` where drop() does `ga = 0`, or a temporary member container that
+ * a later member lvalue releases from parked_lvalue_owner), the store wrote
+ * freed memory. So when the right-hand side is about to run, push a counted
+ * reference to that container (or 0 for a local / global slot) above the
+ * lvalue; F_ASSIGN_VALUE releases it after the store, and an error unwind
+ * frees it like any other stack value. The container is whatever the last
+ * lvalue step recorded: lv_owner, or for a string character lv_parent (the
+ * container of the slot that holds the string). A range lvalue's own
+ * indices are re-validated at the store (check_range_lvalue_target). Not
+ * covered: the right-hand side deleting the very mapping key being
+ * assigned -- the mapping stays alive but that node does not, and since
+ * nodes are pooled the store can land in whatever key reuses it. */
+static void push_logical_assign_keepalive() {
+  int type = lv_owner_type;
+  refed_t* owner = lv_owner;
+  if (type == T_STRING) {
+    type = lv_parent_type;
+    owner = lv_parent;
+  }
+  STACK_INC;
+  if (owner && (type == T_ARRAY || type == T_CLASS || type == T_MAPPING || type == T_BUFFER)) {
+    owner->ref++;
+    sp->type = type;
+    sp->subtype = 0;
+    sp->u.refed = owner;
+  } else {
+    *sp = const0;
+  }
+}
+
+void free_indexed_lvalue(svalue_t* v) {
+  if (v->type == T_LVALUE_CODEPOINT) {
+    delete v->u.cp_lv;
+    v->u.cp_lv = nullptr;
+  } else if (v->type == T_LVALUE_RANGE) {
+    delete v->u.range_lv;
+    v->u.range_lv = nullptr;
+  }
+}
+
+/* Per-instance string-char lvalue (issue #1358). Validate first so an
+ * error cannot leak the box; then put the box on the caller's slot. */
+static void arm_codepoint_lvalue(svalue_t* slot, svalue_t* owner, LPC_INT ind) {
   UChar32 c = u8_egc_index_as_single_codepoint(owner->u.string, SVALUE_STRLEN(owner), ind);
   if (c == -2 || c == 0) {
     error("Index out of bounds in string index lvalue.\n");
   } else if (c < 0) {
     error("Indexed character is multi-codepoint.\n");
   }
-  global_lvalue_codepoint.index = ind;
-  global_lvalue_codepoint.owner = owner;
-  global_lvalue_codepoint.iter =
-      std::make_unique<EGCSmartIterator>(owner->u.string, SVALUE_STRLEN(owner));
+  auto* box = new codepoint_lvalue_t;
+  /* in range: the lookup above rejected anything past the string's end */
+  box->index = static_cast<int32_t>(ind);
+  box->owner = owner;
+  box->iter = std::make_unique<EGCSmartIterator>(owner->u.string, SVALUE_STRLEN(owner));
+  slot->type = T_LVALUE_CODEPOINT;
+  slot->subtype = 0;
+  slot->u.cp_lv = box;
+}
+
+static void arm_byte_lvalue(svalue_t* slot, unsigned char* p) {
+  slot->type = T_LVALUE_BYTE;
+  slot->subtype = 1;
+  slot->u.lvalue_byte = p;
 }
 
 /*
  * Compute the address of an array element.
  */
 void push_indexed_lvalue(int reverse) {
-  int ind;
+  /* LPC_INT, not int: an index past 32 bits used to truncate and land back
+   * inside the container, silently writing the wrong element. */
+  LPC_INT ind;
   svalue_t* lv;
 
   if (sp->type == T_LVALUE) {
@@ -662,6 +883,8 @@ void push_indexed_lvalue(int reverse) {
 
     switch (lv->type) {
       case T_STRING: {
+        /* arm_codepoint_lvalue takes a 32-bit EGC index */
+        if (ind > INT32_MAX) error("Index out of bounds in string index lvalue.\n");
         if (reverse) {
           if (ind <= 0) error("Index out of bounds in string index lvalue.\n");
           ind = -1 * ind;
@@ -670,10 +893,13 @@ void push_indexed_lvalue(int reverse) {
         }
         /* unlink first so the armed iterator sees the final (unshared) string */
         unlink_string_svalue(lv);
-        aim_lvalue_codepoint(lv, ind);
-        sp->type = T_LVALUE;
-        sp->u.lvalue = &global_lvalue_codepoint_sv;
+        arm_codepoint_lvalue(sp, lv, ind);
 #ifdef REF_RESERVED_WORD
+        /* lv_owner still names the container whose slot holds the string
+         * (or is reset to 0 for a local/global/ref slot); F_MAKE_REF has to
+         * keep THAT alive too, since the box writes into the slot. */
+        lv_parent_type = lv_owner_type;
+        lv_parent = lv_owner;
         lv_owner_type = T_STRING;
         lv_owner_str = lv->u.string;
 #endif
@@ -687,10 +913,7 @@ void push_indexed_lvalue(int reverse) {
         if (ind >= lv->u.buf->size || ind < 0) {
           error("Buffer index out of bounds.\n");
         }
-        sp->type = T_LVALUE;
-        sp->u.lvalue = &global_lvalue_byte;
-        global_lvalue_byte.subtype = 1;
-        global_lvalue_byte.u.lvalue_byte = &lv->u.buf->item[ind];
+        arm_byte_lvalue(sp, &lv->u.buf->item[ind]);
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_BUFFER;
         lv_owner = reinterpret_cast<refed_t*>(lv->u.buf);
@@ -764,10 +987,8 @@ void push_indexed_lvalue(int reverse) {
         lv_owner_type = T_BUFFER;
         lv_owner = reinterpret_cast<refed_t*>(sp->u.buf);
 #endif
-        (--sp)->type = T_LVALUE;
-        sp->u.lvalue = &global_lvalue_byte;
-        global_lvalue_byte.subtype = 1;
-        global_lvalue_byte.u.lvalue_byte = (sp + 1)->u.buf->item + ind;
+        --sp;
+        arm_byte_lvalue(sp, (sp + 1)->u.buf->item + ind);
         break;
       }
 
@@ -797,21 +1018,14 @@ void push_indexed_lvalue(int reverse) {
   }
 }
 
-static struct lvalue_range {
-  size_t ind1, ind2, size;
-  svalue_t* owner;
-} global_lvalue_range;
-
-static svalue_t global_lvalue_range_sv = {T_LVALUE_RANGE};
-
 static void push_lvalue_range(int code) {
-  int32_t ind1, ind2;
+  LPC_INT ind1, ind2;
   size_t size = 0;
   svalue_t* lv;
   std::unique_ptr<EGCSmartIterator> iter = nullptr;
 
   {
-    switch ((lv = global_lvalue_range.owner = sp->u.lvalue)->type) {
+    switch ((lv = lvalue_target(sp))->type) {
       case T_ARRAY:
         size = lv->u.arr->size;
         break;
@@ -846,9 +1060,9 @@ static void push_lvalue_range(int code) {
       error("push_lvalue_range: invalid ind2");
     }
   } else {
-    ind2 = (code & 0x01) ? (size - sp->u.number) : sp->u.number;
+    ind2 = (code & 0x01) ? (static_cast<LPC_INT>(size) - sp->u.number) : sp->u.number;
     ind2 = ind2 + 1;
-    if (ind2 <= 0 || (ind2 > size)) {
+    if (ind2 <= 0 || (ind2 > static_cast<LPC_INT>(size))) {
       error(
           "The 2nd index to range lvalue must be >= -1 and < sizeof(indexed "
           "value)\n");
@@ -868,19 +1082,23 @@ static void push_lvalue_range(int code) {
       error("push_lvalue_range: invalid ind1");
     }
   } else {
-    ind1 = (code & 0x10) ? (size - sp->u.number) : sp->u.number;
-    if (ind1 < 0 || ind1 > size) {
+    ind1 = (code & 0x10) ? (static_cast<LPC_INT>(size) - sp->u.number) : sp->u.number;
+    if (ind1 < 0 || ind1 > static_cast<LPC_INT>(size)) {
       error(
           "The 1st index to range lvalue must be >= 0 and <= sizeof(indexed "
           "value)\n");
     }
   }
 
-  global_lvalue_range.ind1 = ind1;
-  global_lvalue_range.ind2 = ind2;
-  global_lvalue_range.size = size;
-  sp->type = T_LVALUE;
-  sp->u.lvalue = &global_lvalue_range_sv;
+  auto* box = new range_lvalue_t;
+  box->ind1 = static_cast<size_t>(ind1);
+  box->ind2 = static_cast<size_t>(ind2);
+  box->size = size;
+  box->owner = lv;
+  box->type = lv->type;
+  sp->type = T_LVALUE_RANGE;
+  sp->subtype = 0;
+  sp->u.range_lv = box;
 }
 
 /* Convert a value into a fresh buffer: a string contributes its raw
@@ -916,14 +1134,17 @@ buffer_t* svalue_to_buffer_bytes(svalue_t* from) {
   error("Cannot convert value to buffer: expected string or array of ints 0..255.\n");
 }
 
-void copy_lvalue_range(svalue_t* from) {
+void copy_lvalue_range(svalue_t* lval, svalue_t* from) {
   int ind1, ind2, size, fsize;
   svalue_t* owner;
+  range_lvalue_t* box = lval->u.range_lv;
 
-  ind1 = global_lvalue_range.ind1;
-  ind2 = global_lvalue_range.ind2;
-  size = global_lvalue_range.size;
-  owner = global_lvalue_range.owner;
+  check_range_lvalue_target(box);
+
+  ind1 = static_cast<int>(box->ind1);
+  ind2 = static_cast<int>(box->ind2);
+  size = static_cast<int>(box->size);
+  owner = box->owner;
 
   switch (owner->type) {
     case T_ARRAY: {
@@ -1072,56 +1293,88 @@ void copy_lvalue_range(svalue_t* from) {
 }
 
 template <typename F>
-void assign_lvalue_codepoint(F&& func) {
+void assign_lvalue_codepoint(svalue_t* lval, F&& func) {
+  codepoint_lvalue_t* cp = lval->u.cp_lv;
+  if (!cp) {
+    error("Reference is invalid.\n");
+  }
   {
-    auto pos = global_lvalue_codepoint.index;
+    auto pos = cp->index;
 
-    UChar32 c = u8_egc_index_as_single_codepoint(global_lvalue_codepoint.owner->u.string,
-                                                 SVALUE_STRLEN(global_lvalue_codepoint.owner), pos);
-    if (c < 0) {
-      error("Invalid string index, multi-codepoint character.\n");
+    /* Another live codepoint lvalue (chained `s[i] = s[j] = x`, or two
+     * `ref s[i]` parameters) may have already replaced the owner string.
+     * The box's iterator still names the previous bytes -- and F_MAKE_REF
+     * keep-alive can hold that allocation, so a write would copy the stale
+     * value (`set_chars(ref s[0], ref s[1])` left "aY"). Always retarget
+     * from the current owner before copying. */
+    if (!cp->owner || cp->owner->type != T_STRING) {
+      error("Reference is invalid.\n");
+    }
+    /* Rebuild, do not reset(). reset() has a subrange fast path that
+     * keeps ascii_ when the new range sits inside the old one. An
+     * in-place same-length range splice (g[0..1] = "é") can turn those
+     * bytes non-ASCII at the same address, so the shortcut then feeds
+     * u8_copy_and_replace_codepoint_at a stale byte offset and a short
+     * allocation. Master re-armed a fresh iterator on every F_REF_LVALUE. */
+    cp->iter = std::make_unique<EGCSmartIterator>(cp->owner->u.string, SVALUE_STRLEN(cp->owner));
+
+    UChar32 c = u8_egc_index_as_single_codepoint(cp->owner->u.string, SVALUE_STRLEN(cp->owner), pos);
+    /* 0 / -2 mean the index is at or past the last EGC (same as
+     * arm_codepoint_lvalue). A stale ref after the owner was truncated
+     * used to treat 0 as U+0000, size the replacement one byte short,
+     * and write past the allocation. */
+    if (c == -2 || c == 0) {
+      error("Index out of bounds in string index lvalue.\n");
+    } else if (c < 0) {
+      error("Indexed character is multi-codepoint.\n");
     }
     auto old_len = U8_LENGTH(c);
     DEBUG_CHECK(old_len == 0, "Invalid UTF-8 Codepoint: assign_lvalue_codepoint");
 
-    auto newc = func(c);
+    /* The new value is computed and checked as an LPC int: narrowing it to
+     * a UChar32 first would let 0x100000041 pass as 'A'. */
+    LPC_INT const newc = func(c);
     if (newc == 0) {
       error("Strings cannot contain 0 byte.\n");
     }
-    c = newc;
+    if (newc < 0 || newc > UCHAR_MAX_VALUE) {
+      error("Strings cannot contain invalid utf8 codepoint.\n");
+    }
+    c = static_cast<UChar32>(newc);
     auto new_len = U8_LENGTH(c);
     if (!new_len) {
       error("Strings cannot contain invalid utf8 codepoint.\n");
     }
-    auto res = new_string(SVALUE_STRLEN(global_lvalue_codepoint.owner) - old_len + new_len,
-                          "assign_lvalue_codepoint");
-    u8_copy_and_replace_codepoint_at(*global_lvalue_codepoint.iter, res, pos, c);
+    auto res = new_string(SVALUE_STRLEN(cp->owner) - old_len + new_len, "assign_lvalue_codepoint");
+    u8_copy_and_replace_codepoint_at(*cp->iter, res, pos, c);
 
-    free_string_svalue(global_lvalue_codepoint.owner);
+    free_string_svalue(cp->owner);
 
-    global_lvalue_codepoint.owner->u.string = res;
-    global_lvalue_codepoint.owner->subtype = STRING_MALLOC;
-    global_lvalue_codepoint.iter = std::make_unique<EGCSmartIterator>(
-        global_lvalue_codepoint.owner->u.string, SVALUE_STRLEN(global_lvalue_codepoint.owner));
+    cp->owner->u.string = res;
+    cp->owner->subtype = STRING_MALLOC;
+    cp->iter = std::make_unique<EGCSmartIterator>(cp->owner->u.string, SVALUE_STRLEN(cp->owner));
   }
 }
 
-/* Add delta to the codepoint behind the active T_LVALUE_CODEPOINT lvalue
+/* Add delta to the codepoint behind a T_LVALUE_CODEPOINT slot
  * and return the resulting codepoint (for the rvalue of += / -=). */
-LPC_INT codepoint_lvalue_add(LPC_INT delta) {
-  UChar32 out = 0;
-  assign_lvalue_codepoint([&out, delta](UChar32 c) { return out = c + delta; });
+LPC_INT codepoint_lvalue_add(svalue_t* lval, LPC_INT delta) {
+  LPC_INT out = 0;
+  assign_lvalue_codepoint(lval, [&out, delta](UChar32 c) { return out = c + delta; });
   return out;
 }
 
-void assign_lvalue_range(svalue_t* from) {
+void assign_lvalue_range(svalue_t* lval, svalue_t* from) {
   int ind1, ind2, size, fsize;
   svalue_t* owner;
+  range_lvalue_t* box = lval->u.range_lv;
 
-  ind1 = global_lvalue_range.ind1;
-  ind2 = global_lvalue_range.ind2;
-  size = global_lvalue_range.size;
-  owner = global_lvalue_range.owner;
+  check_range_lvalue_target(box);
+
+  ind1 = static_cast<int>(box->ind1);
+  ind2 = static_cast<int>(box->ind2);
+  size = static_cast<int>(box->size);
+  owner = box->owner;
 
   switch (owner->type) {
     case T_ARRAY: {
@@ -1348,7 +1601,7 @@ static void add_svalue_type_name(outbuffer_t* buf, svalue_t* val) {
 }
 
 void push_control_stack(int frkind) {
-  if (csp == &control_stack[CFG_MAX_CALL_DEPTH - 1]) {
+  if (csp == control_stack_last) {
     too_deep_error = 1;
     error("Too deep recursion.\n");
   }
@@ -1357,12 +1610,16 @@ void push_control_stack(int frkind) {
   csp->ob = current_object;
   csp->framekind = frkind;
   csp->prev_ob = previous_ob;
+  csp->hook_target = nullptr;
   csp->fp = fp;
   csp->prog = current_prog;
   csp->pc = pc;
   csp->function_index_offset = function_index_offset;
   csp->variable_index_offset = variable_index_offset;
   csp->defers = nullptr;
+#ifdef DEBUG
+  csp->save_temporaries = stack_in_use_as_temporary;
+#endif
   csp->trace_id.reset();
 }
 
@@ -1821,7 +2078,7 @@ unsigned char fake_program = F_RETURN;
  * These frames are the ones that show up as <function> in error traces.
  */
 void setup_fake_frame(funptr_t* fun) {
-  if (csp == &control_stack[CFG_MAX_CALL_DEPTH - 1]) {
+  if (csp == control_stack_last) {
     too_deep_error = 1;
     error("Too deep recursion.\n");
   }
@@ -1831,6 +2088,7 @@ void setup_fake_frame(funptr_t* fun) {
   csp->fr.funp = fun;
   csp->ob = current_object;
   csp->prev_ob = previous_ob;
+  csp->hook_target = nullptr;
   csp->fp = fp;
   csp->prog = current_prog;
   csp->pc = pc;
@@ -2163,14 +2421,443 @@ static int stack_size[60];
 static char* previous_pc[60];
 static int last;
 
+/* ++ / -- on an already-resolved slot (issue #1358). `op` is one of
+ * F_INC/F_DEC (no result), F_PRE_INC/F_PRE_DEC (result is the new value) or
+ * F_POST_INC/F_POST_DEC (result is the old value); `out` receives the result
+ * and is null for the void forms. Shared by the six opcodes, which pass the
+ * lvalue they popped, and the fused stores, which pass the slot directly. */
+static void incdec_slot(svalue_t* lval, int op, svalue_t* out) {
+  bool const inc = (op == F_INC || op == F_PRE_INC || op == F_POST_INC);
+  bool const post = (op == F_POST_INC || op == F_POST_DEC);
+  int const delta = inc ? 1 : -1;
+
+  switch (lval->type) {
+    case T_NUMBER: {
+      LPC_INT const old = lval->u.number;
+      lval->u.number = old + delta;
+      /* the slot now holds a real number, not "undefined" (AGENTS.md 13.11) */
+      lval->subtype = 0;
+      if (out) {
+        out->type = T_NUMBER;
+        out->subtype = 0;
+        out->u.number = post ? old : lval->u.number;
+      }
+      return;
+    }
+    case T_REAL: {
+      LPC_FLOAT const old = lval->u.real;
+      lval->u.real = old + delta;
+      if (out) {
+        out->type = T_REAL;
+        out->u.real = post ? old : lval->u.real;
+      }
+      return;
+    }
+    case T_LVALUE_BYTE: {
+      unsigned char const old = *lval->u.lvalue_byte;
+      if (old == (inc ? 255 : 0)) {
+        error("Buffer byte value out of range: must be 0..255.\n");
+      }
+      if (!inc && lval->subtype == 0 && old == '\x1') {
+        error("Strings cannot contain 0 bytes.\n");
+      }
+      *lval->u.lvalue_byte = static_cast<unsigned char>(old + delta);
+      if (out) {
+        out->type = T_NUMBER;
+        out->subtype = 0;
+        out->u.number = post ? old : *lval->u.lvalue_byte;
+      }
+      return;
+    }
+    case T_LVALUE_CODEPOINT: {
+      LPC_INT oldval = 0;
+      LPC_INT newval = 0;
+      /* Return LPC_INT (not UChar32): assign_lvalue_codepoint validates the
+       * full width before narrowing (#1441). */
+      assign_lvalue_codepoint(lval, [&](UChar32 c) {
+        oldval = c;
+        return newval = c + delta;
+      });
+      if (out) {
+        out->type = T_NUMBER;
+        out->subtype = 0;
+        out->u.number = post ? oldval : newval;
+      }
+      return;
+    }
+    default:
+      error(inc ? "++ of non-numeric argument\n" : "-- of non-numeric argument\n");
+  }
+}
+
+/* The += body on an already-resolved slot; the rhs is at sp. Shared by
+ * F_ADD_EQ / F_VOID_ADD_EQ and the fused stores (issue #1358). */
+static void add_eq_slot(svalue_t* lval, int instruction) {
+  if (lval->type == T_LVALUE_CODEPOINT || lval->type == T_LVALUE_BYTE) {
+    LPC_INT res;
+
+    if (sp->type != T_NUMBER) {
+      error("Bad right type to += of char lvalue.\n");
+    }
+    if (lval->type == T_LVALUE_CODEPOINT) {
+      res = codepoint_lvalue_add(lval, sp->u.number);
+    } else {
+      res = *lval->u.lvalue_byte + sp->u.number;
+      if (res < 0 || res > 255) {
+        error("Buffer byte value out of range: must be 0..255.\n");
+      }
+      *lval->u.lvalue_byte = static_cast<unsigned char>(res);
+    }
+    if (instruction == F_ADD_EQ) { /* reuse the RHS slot as the rvalue */
+      sp->subtype = 0;
+      sp->u.number = res;
+    } else {
+      sp--;
+    }
+    return;
+  }
+  switch (lval->type) {
+    case T_STRING:
+      if (sp->type == T_STRING) {
+        SVALUE_STRING_JOIN(lval, sp, "f_add_eq: 1");
+      } else if (sp->type == T_NUMBER) {
+        char buff[100];
+        sprintf(buff, "%" LPC_INT_FMTSTR_P, sp->u.number);
+        EXTEND_SVALUE_STRING(lval, buff, "f_add_eq: 2");
+      } else if (sp->type == T_REAL) {
+        char buff[400];
+        sprintf(buff, "%" LPC_FLOAT_FMTSTR_P, sp->u.real);
+        EXTEND_SVALUE_STRING(lval, buff, "f_add_eq: 2");
+      } else if (sp->type == T_OBJECT) {
+        /* Extend before dropping the ref (obname dies with the object's
+           last reference), and leave sp on the consumed RHS slot like
+           the other branches: the extra sp-- here unbalanced the stack,
+           making the trailing rvalue store below clobber a live slot. */
+        EXTEND_SVALUE_STRING(lval, "/", "f_add_eq: 2");
+        EXTEND_SVALUE_STRING(lval, sp->u.ob->obname, "f_add_eq: 2");
+        free_object(&sp->u.ob, "f_add_eq: 2");
+      } else {
+        bad_argument(sp, T_OBJECT | T_STRING | T_NUMBER | T_REAL, 2, instruction);
+      }
+      break;
+    case T_NUMBER:
+      if (sp->type == T_NUMBER) {
+        lval->u.number += sp->u.number;
+        lval->subtype = 0;
+        /* both sides are numbers, no freeing required */
+      } else if (sp->type == T_REAL) {
+        /* A statically int-typed lvalue never reaches here with a
+         * float rhs -- the compiler already coerced the rhs to int
+         * (rule_expr_assign, grammar_rules_exprs.cc), including a
+         * TYPE_ANY/UNKNOWN rhs such as call_other (#1365) or a
+         * mapping/array index (#1384). This is an untyped lvalue
+         * (mixed variable, mapping value): promote it to float,
+         * since op= is the only way such a slot can ever become one. */
+        LPC_FLOAT result = lval->u.number + sp->u.real;
+        lval->type = T_REAL;
+        lval->u.real = result;
+        /* both sides are numbers, no freeing required */
+      } else {
+        error(
+            "Left hand side of += is a number (or zero); right side is "
+            "not a number.\n");
+      }
+      break;
+    case T_REAL:
+      if (sp->type == T_NUMBER) {
+        lval->u.real += sp->u.number;
+        /* both sides are numerics, no freeing required */
+      } else if (sp->type == T_REAL) {
+        lval->u.real += sp->u.real;
+        /* both sides are numerics, no freeing required */
+      } else {
+        error(
+            "Left hand side of += is a number (or zero); right side is "
+            "not a number.\n");
+      }
+      break;
+    case T_BUFFER:
+      if (sp->type == T_STRING || sp->type == T_ARRAY) {
+        /* buffer += string appends its raw UTF-8 bytes;
+         * buffer += array of ints 0..255 appends one byte each */
+        buffer_t* conv = svalue_to_buffer_bytes(sp);
+        buffer_t* b = allocate_buffer(lval->u.buf->size + conv->size);
+
+        memcpy(b->item, lval->u.buf->item, lval->u.buf->size);
+        memcpy(b->item + lval->u.buf->size, conv->item, conv->size);
+        free_buffer(conv);
+        free_svalue(sp, "f_add_eq: buffer conv");
+        free_buffer(lval->u.buf);
+        lval->u.buf = b;
+      } else if (sp->type != T_BUFFER) {
+        bad_argument(sp, T_BUFFER | T_STRING | T_ARRAY, 2, instruction);
+      } else {
+        buffer_t* b;
+
+        b = allocate_buffer(lval->u.buf->size + sp->u.buf->size);
+        memcpy(b->item, lval->u.buf->item, lval->u.buf->size);
+        memcpy(b->item + lval->u.buf->size, sp->u.buf->item, sp->u.buf->size);
+        free_buffer(sp->u.buf);
+        free_buffer(lval->u.buf);
+        lval->u.buf = b;
+      }
+      break;
+    case T_ARRAY:
+      if (sp->type != T_ARRAY) {
+        bad_argument(sp, T_ARRAY, 2, instruction);
+      } else {
+        /* add_array now frees the arrays */
+        lval->u.arr = add_array(lval->u.arr, sp->u.arr);
+      }
+      break;
+    case T_MAPPING:
+      if (sp->type != T_MAPPING) {
+        bad_argument(sp, T_MAPPING, 2, instruction);
+      } else {
+        absorb_mapping(lval->u.map, sp->u.map);
+        free_mapping(sp->u.map); /* free RHS */
+        /* LHS not freed because its being reused */
+      }
+      break;
+    default:
+      bad_arg(1, instruction);
+  }
+
+  if (instruction == F_ADD_EQ) { /* not void add_eq */
+    assign_svalue_no_free(sp, lval);
+  } else {
+    /*
+     * but if (void)add_eq then no need to produce an
+     * rvalue
+     */
+    sp--;
+  }
+}
+
+/* F_VOID_ASSIGN's store through a popped lvalue (or a plain slot); the rhs
+ * is at sp and is consumed. */
+static void void_assign_slot(svalue_t* lval) {
+  if (sp->type != T_INVALID) {
+    switch (lval->type) {
+      case T_LVALUE_BYTE: {
+        if (sp->type != T_NUMBER) {
+          error("Illegal rhs to byte lvalue\n");
+        } else {
+          LPC_INT n = (sp--)->u.number;
+          if (n < 0 || n > 255) {
+            error("Buffer byte value out of range: must be 0..255.\n");
+          }
+          *lval->u.lvalue_byte = static_cast<unsigned char>(n);
+        }
+        break;
+      }
+      case T_LVALUE_RANGE: {
+        /* Pop only after the copy: copy_lvalue_range() consumes the rhs, but
+         * every error() in it (a wrong rhs type, an oversized result) fires
+         * before that, and the unwind only frees what is still above sp --
+         * `copy_lvalue_range(lval, sp--)` leaked the rhs on those errors. */
+        copy_lvalue_range(lval, sp);
+        sp--;
+        break;
+      }
+      case T_LVALUE_CODEPOINT: {
+        if (sp->type != T_NUMBER) {
+          error("Illegal rhs to byte lvalue\n");
+        }
+        /* LPC_INT, not UChar32: narrowing first lets 0x100000041 pass as 'A'
+         * (assign_lvalue_codepoint checks the full int; #1441). */
+        LPC_INT const newc = sp->u.number;
+        assign_lvalue_codepoint(lval, [=](UChar32 /*unused*/) { return newc; });
+        pop_stack();
+        break;
+      }
+      default: {
+        free_svalue(lval, "F_VOID_ASSIGN : 3");
+        *lval = *sp--;
+      }
+    }
+  } else {
+    sp--;
+  }
+}
+
+/* F_ASSIGN: the lvalue is at sp, the value below it and stays as the
+ * result. Index/range dests need the kind switch; a T_LVALUE unwraps to a
+ * real slot and is a plain store (issue #1358). */
+static void assign_through_lvalue() {
+  svalue_t* dest = lvalue_target(sp);
+  if (is_indexed_lvalue(dest)) {
+    assign_value_to_lvalue(dest, sp - 1, "F_ASSIGN");
+  } else {
+    assign_svalue(dest, sp - 1);
+  }
+  free_svalue(sp--, "F_ASSIGN");
+  /* rvalue is already in the correct place */
+}
+
+/* Run store/compound op `op` through the lvalue at sp, exactly as the
+ * standalone opcode does. The fused index ops fall back to this for
+ * containers they have no fast path for. */
+static void lvalue_op(int op) {
+  switch (op) {
+    case F_ASSIGN:
+      assign_through_lvalue();
+      break;
+    case F_VOID_ASSIGN: {
+      PoppedLvalue lv;
+      void_assign_slot(lv.target());
+      break;
+    }
+    case F_ADD_EQ:
+    case F_VOID_ADD_EQ: {
+      PoppedLvalue lv;
+      add_eq_slot(lv.target(), op);
+      break;
+    }
+    case F_SUB_EQ:
+      f_sub_eq();
+      break;
+    case F_AND_EQ:
+      f_and_eq();
+      break;
+    case F_OR_EQ:
+      f_or_eq();
+      break;
+    case F_XOR_EQ:
+      f_xor_eq();
+      break;
+    case F_LSH_EQ:
+      f_lsh_eq();
+      break;
+    case F_RSH_EQ:
+      f_rsh_eq();
+      break;
+    case F_MULT_EQ:
+      f_mult_eq();
+      break;
+    case F_DIV_EQ:
+      f_div_eq();
+      break;
+    case F_MOD_EQ:
+      f_mod_eq();
+      break;
+    case F_INC:
+    case F_DEC: {
+      PoppedLvalue lv;
+      incdec_slot(lv.target(), op, nullptr);
+      break;
+    }
+    case F_PRE_INC:
+    case F_PRE_DEC:
+    case F_POST_INC:
+    case F_POST_DEC: {
+      PoppedLvalue lv(PoppedLvalue::Steal);
+      incdec_slot(lv.target(), op, sp);
+      break;
+    }
+    default:
+      error("Invalid Program: bad fused store op %d.\n", op);
+  }
+}
+
+/* Run store/compound op `op` on `dest`, a plain value slot (a local, a
+ * global, an array element or a mapping value) -- no lvalue is pushed, so
+ * nothing re-dispatches on its kind (issue #1358). The rhs, if the op has
+ * one, is at sp; the result is left where the standalone opcode leaves it. */
+static void slot_op(int op, svalue_t* dest) {
+  switch (op) {
+    case F_ASSIGN:
+      assign_svalue(dest, sp);
+      break;
+    case F_VOID_ASSIGN:
+      void_assign_slot(dest);
+      break;
+    case F_ADD_EQ:
+    case F_VOID_ADD_EQ:
+      add_eq_slot(dest, op);
+      break;
+    case F_SUB_EQ:
+      sub_eq_slot(dest);
+      break;
+    case F_AND_EQ:
+      and_eq_slot(dest);
+      break;
+    case F_OR_EQ:
+      or_eq_slot(dest);
+      break;
+    case F_XOR_EQ:
+      xor_eq_slot(dest);
+      break;
+    case F_LSH_EQ:
+      lsh_eq_slot(dest);
+      break;
+    case F_RSH_EQ:
+      rsh_eq_slot(dest);
+      break;
+    case F_MULT_EQ:
+      mult_eq_slot(dest);
+      break;
+    case F_DIV_EQ:
+      div_eq_slot(dest);
+      break;
+    case F_MOD_EQ:
+      mod_eq_slot(dest);
+      break;
+    case F_INC:
+    case F_DEC:
+      incdec_slot(dest, op, nullptr);
+      break;
+    case F_PRE_INC:
+    case F_PRE_DEC:
+    case F_POST_INC:
+    case F_POST_DEC:
+      /* make the result slot valid before anything can error() */
+      push_number(0);
+      incdec_slot(dest, op, sp);
+      break;
+    default:
+      error("Invalid Program: bad fused store op %d.\n", op);
+  }
+}
+
+/* op on container[index], the index at sp (above the rhs, if any). Arrays
+ * and mappings resolve straight to the element slot; anything else (a
+ * string char, a buffer byte, a non-integer array index, a bad container)
+ * goes through the general index lvalue so its behaviour and errors are
+ * exactly those of the unfused sequence. */
+static void index_slot_op(int op, svalue_t* container) {
+  svalue_t* dest;
+  if (container->type == T_MAPPING) {
+    if (!(dest = find_for_insert(container->u.map, sp, 0))) {
+      mapping_too_large();
+    }
+    free_svalue(sp--, "index_slot_op");
+  } else if (container->type == T_ARRAY && sp->type == T_NUMBER) {
+    LPC_INT const ind = sp->u.number;
+    if (ind < 0 || ind >= container->u.arr->size) {
+      error("Array index out of bounds\n");
+    }
+    dest = container->u.arr->item + ind;
+    sp--;
+  } else {
+    STACK_INC;
+    sp->type = T_LVALUE;
+    sp->u.lvalue = container;
+    push_indexed_lvalue(0);
+    lvalue_op(op);
+    return;
+  }
+  slot_op(op, dest);
+}
+
 void eval_instruction(char* p) {
   DEBUG_CHECK(current_error_context == nullptr, "No error context");
 
   ScopedTracer _tracer(__PRETTY_FUNCTION__);
 
-#ifdef DEBUG
-  int num_arg;
-#endif
+  /* Per-efun arity for F_EFUN* dispatch. Passed into efun_table entries —
+   * there is no st_num_arg global (nested LPC would clobber it). */
+  int num_arg = 0;
   LPC_INT i, n;
   LPC_FLOAT real;
   svalue_t* lval;
@@ -2232,7 +2919,7 @@ void eval_instruction(char* p) {
       last = (last + 1) % (sizeof previous_instruction / sizeof(int));
     }
 
-    if (outoftime) {
+    if (outoftime && !hooks_eval_may_continue()) {
       debug_message("Eval interrupted: object %s cost limit reached, limit: %ld usec.\n",
                     current_object->obname, max_eval_cost);
       set_eval(max_eval_cost);
@@ -2289,29 +2976,10 @@ void eval_instruction(char* p) {
         }
         break;
       case F_INC:
-        if (sp->type != T_LVALUE) {
-          error("Invalid Program: non-lvalue argument to ++\n");
-        }
-        lval = (sp--)->u.lvalue;
-        switch (lval->type) {
-          case T_NUMBER:
-            lval->u.number++;
-            break;
-          case T_REAL:
-            lval->u.real++;
-            break;
-          case T_LVALUE_BYTE:
-            if (*lval->u.lvalue_byte == 255) {
-              error("Buffer byte value out of range: must be 0..255.\n");
-            }
-            ++*lval->u.lvalue_byte;
-            break;
-          case T_LVALUE_CODEPOINT: {
-            assign_lvalue_codepoint([](UChar32 c) { return c + 1; });
-            break;
-          }
-          default:
-            error("++ of non-numeric argument\n");
+        if (!is_stack_lvalue(sp)) error("Invalid Program: non-lvalue argument to ++\n");
+        {
+          PoppedLvalue lv;
+          incdec_slot(lv.target(), instruction, nullptr);
         }
         break;
       case F_WHILE_DEC: {
@@ -2336,6 +3004,9 @@ void eval_instruction(char* p) {
         STACK_INC;
         sp->type = T_LVALUE;
         sp->u.lvalue = fp + EXTRACT_UCHAR(pc++);
+#ifdef REF_RESERVED_WORD
+        lv_owner_type = 0; /* a frame slot has no container to keep alive */
+#endif
         break;
 #ifdef REF_RESERVED_WORD
       case F_MAKE_REF: {
@@ -2346,15 +3017,43 @@ void eval_instruction(char* p) {
          * inside structures may not, however ...
          */
         ref = make_ref();
-        ref->lvalue = sp->u.lvalue;
-        if (ref->lvalue == &global_lvalue_codepoint_sv) {
-          // sp->u.lvalue can be the shared codepoint sentinel here (e.g. a
-          // call-site `f(ref s[i])`, armed by push_indexed_lvalue just
-          // before this opcode runs) -- capture ITS owner/index onto this
-          // ref, or a later F_REF/F_REF_LVALUE has nothing of its own to
-          // re-arm the shared scratch state from.
-          ref->codepoint_owner = global_lvalue_codepoint.owner;
-          ref->codepoint_index = global_lvalue_codepoint.index;
+        if (sp->type == T_LVALUE_RANGE) {
+          /* rule_expr_ref rejects this; keep the runtime trap so a box
+           * is never parked in a ref F_REF would bit-copy. */
+          error("Illegal to make reference to range\n");
+        }
+        if (sp->type == T_LVALUE_CODEPOINT || sp->type == T_LVALUE_BYTE) {
+          /* Transfer the per-instance box into index_sv so it outlives
+           * this stack slot. sv still holds the container keep-alive
+           * below -- stuffing both into sv was clobbering the box, so
+           * `increment(ref b[1])` wrote a T_NUMBER in the ref and left
+           * the buffer unchanged. */
+          ref->index_sv = *sp;
+          ref->lvalue = &ref->index_sv;
+          sp->type = T_NUMBER;
+          sp->subtype = 0;
+          sp->u.number = 0;
+          /* A string-char box writes into the slot that holds the string;
+           * when that slot is inside an array / class / mapping, the ref
+           * must keep the container alive too, or a callee that drops it
+           * (`ga = 0`) leaves the box writing into freed memory -- for a
+           * mapping, into whichever mapping reuses the node. */
+          if (ref->index_sv.type == T_LVALUE_CODEPOINT &&
+              (lv_parent_type == T_ARRAY || lv_parent_type == T_CLASS ||
+               lv_parent_type == T_MAPPING)) {
+            ref->parent_sv.type = lv_parent_type;
+            ref->parent_sv.subtype = 0;
+            ref->parent_sv.u.refed = lv_parent;
+            lv_parent->ref++;
+            if (lv_parent_type == T_MAPPING) {
+              (reinterpret_cast<mapping_t*>(lv_parent))->count |= MAP_LOCKED;
+            }
+          }
+        } else {
+          /* Nested `ref c` on a parameter that is already a ref: lvalue
+           * points at the outer ref's index_sv (the box). Do not snapshot
+           * owner/index -- F_REF reads the box. */
+          ref->lvalue = sp->u.lvalue;
         }
         if (op != F_GLOBAL_LVALUE && op != F_LOCAL_LVALUE && op != F_REF_LVALUE) {
           ref->sv.type = lv_owner_type;
@@ -2373,8 +3072,6 @@ void eval_instruction(char* p) {
               (reinterpret_cast<mapping_t*>(lv_owner))->count |= MAP_LOCKED;
             }
           }
-        } else {
-          ref->sv.type = T_NUMBER;
         }
         sp->type = T_REF;
         sp->u.ref = ref;
@@ -2413,12 +3110,23 @@ void eval_instruction(char* p) {
             push_number(*reflval->u.lvalue_byte);
             break;
           } else if (reflval->type == T_LVALUE_CODEPOINT) {
-            // Read from THIS ref's own owner/index, not the shared scratch
-            // global -- a concurrently-armed string-char lvalue elsewhere
-            // (another ref, or a plain s[i]) must not corrupt this read.
-            svalue_t* owner = s->u.ref->codepoint_owner;
-            push_number(u8_egc_index_as_single_codepoint(owner->u.string, SVALUE_STRLEN(owner),
-                                                          s->u.ref->codepoint_index));
+            /* Read the box (index_sv or a nested ref's pointer to it).
+             * A snapshot on the ref itself was only filled when F_MAKE_REF
+             * saw T_LVALUE_CODEPOINT on the stack -- `inner(ref c)` after
+             * `outer(ref s[0])` saw T_LVALUE and left codepoint_owner
+             * null, then segfaulted on the read. */
+            codepoint_lvalue_t* cp = reflval->u.cp_lv;
+            if (!cp || !cp->owner || cp->owner->type != T_STRING) {
+              error("Reference is invalid.\n");
+            }
+            UChar32 c = u8_egc_index_as_single_codepoint(cp->owner->u.string,
+                                                         SVALUE_STRLEN(cp->owner), cp->index);
+            if (c == -2 || c == 0) {
+              error("Index out of bounds in string index lvalue.\n");
+            } else if (c < 0) {
+              error("Indexed character is multi-codepoint.\n");
+            }
+            push_number(c);
             break;
           }
         }
@@ -2435,17 +3143,12 @@ void eval_instruction(char* p) {
 
         if (s->type == T_REF) {
           if (s->u.ref->lvalue) {
-            if (s->u.ref->lvalue == &global_lvalue_codepoint_sv) {
-              // The lvalue consumer (=, ++, --, +=, -=) reads/writes through
-              // the shared scratch global; re-arm it from THIS ref's own
-              // owner/index right before use, since it may have been
-              // retargeted by another string-char lvalue since this ref was
-              // armed.
-              aim_lvalue_codepoint(s->u.ref->codepoint_owner, s->u.ref->codepoint_index);
-            }
             STACK_INC;
             sp->type = T_LVALUE;
             sp->u.lvalue = s->u.ref->lvalue;
+            /* the outer ref keeps its own container alive for longer than
+             * any ref made through it */
+            lv_owner_type = 0;
           } else {
             error("Reference is invalid.\n");
           }
@@ -2629,12 +3332,12 @@ void eval_instruction(char* p) {
         pc += offset;
         break;
       case F_LOR_EQ: {
-        if (sp->type != T_LVALUE) {
+        if (!is_stack_lvalue(sp)) {
           error("Invalid Program: non-lvalue argument to ||=.");
         }
-        svalue_t* lval = sp->u.lvalue;
-        if ((lval->type == T_NUMBER && !lval->u.number) ||
-            (lval->type == T_REAL && !lval->u.real)) {
+        svalue_t* lval = lvalue_target(sp);
+        if (logical_lvalue_is_false(lval)) {
+          push_logical_assign_keepalive();
           pc += 2;
         } else {
           replace_lvalue_with_value_on_stack(sp, "F_LOR_EQ");
@@ -2644,26 +3347,27 @@ void eval_instruction(char* p) {
         break;
       }
       case F_LAND_EQ: {
-        if (sp->type != T_LVALUE) {
+        if (!is_stack_lvalue(sp)) {
           error("Invalid Program: non-lvalue argument to &&=.");
         }
-        svalue_t* lval = sp->u.lvalue;
-        if ((lval->type == T_NUMBER && !lval->u.number) ||
-            (lval->type == T_REAL && !lval->u.real)) {
+        svalue_t* lval = lvalue_target(sp);
+        if (logical_lvalue_is_false(lval)) {
           replace_lvalue_with_value_on_stack(sp, "F_LAND_EQ");
           COPY_SHORT(&offset, pc);
           pc += offset;
         } else {
+          push_logical_assign_keepalive();
           pc += 2;
         }
         break;
       }
       case F_NULLISH_EQ: {
-        if (sp->type != T_LVALUE) {
+        if (!is_stack_lvalue(sp)) {
           error("Invalid Program: non-lvalue argument to ??=.");
         }
-        svalue_t* lval = sp->u.lvalue;
+        svalue_t* lval = lvalue_target(sp);
         if (lval->type == T_NUMBER && !lval->u.number && (lval->subtype == T_UNDEFINED)) {
+          push_logical_assign_keepalive();
           pc += 2;
         } else {
           replace_lvalue_with_value_on_stack(sp, "F_NULLISH_EQ");
@@ -2903,146 +3607,10 @@ void eval_instruction(char* p) {
       }
       case F_VOID_ADD_EQ:
       case F_ADD_EQ:
-        if (sp->type != T_LVALUE) error("Invalid Program: non-lvalue argument to +=.");
-        lval = sp->u.lvalue;
-        sp--; /* points to the RHS */
-        if (lval->type == T_LVALUE_CODEPOINT || lval->type == T_LVALUE_BYTE) {
-          LPC_INT res;
-
-          if (sp->type != T_NUMBER) {
-            error("Bad right type to += of char lvalue.\n");
-          }
-          if (lval->type == T_LVALUE_CODEPOINT) {
-            res = codepoint_lvalue_add(sp->u.number);
-          } else {
-            res = *lval->u.lvalue_byte + sp->u.number;
-            if (res < 0 || res > 255) {
-              error("Buffer byte value out of range: must be 0..255.\n");
-            }
-            *lval->u.lvalue_byte = static_cast<unsigned char>(res);
-          }
-          if (instruction == F_ADD_EQ) { /* reuse the RHS slot as the rvalue */
-            sp->subtype = 0;
-            sp->u.number = res;
-          } else {
-            sp--;
-          }
-          break;
-        }
-        switch (lval->type) {
-          case T_STRING:
-            if (sp->type == T_STRING) {
-              SVALUE_STRING_JOIN(lval, sp, "f_add_eq: 1");
-            } else if (sp->type == T_NUMBER) {
-              char buff[100];
-              sprintf(buff, "%" LPC_INT_FMTSTR_P, sp->u.number);
-              EXTEND_SVALUE_STRING(lval, buff, "f_add_eq: 2");
-            } else if (sp->type == T_REAL) {
-              char buff[400];
-              sprintf(buff, "%" LPC_FLOAT_FMTSTR_P, sp->u.real);
-              EXTEND_SVALUE_STRING(lval, buff, "f_add_eq: 2");
-            } else if (sp->type == T_OBJECT) {
-              /* Extend before dropping the ref (obname dies with the object's
-                 last reference), and leave sp on the consumed RHS slot like
-                 the other branches: the extra sp-- here unbalanced the stack,
-                 making the trailing rvalue store below clobber a live slot. */
-              EXTEND_SVALUE_STRING(lval, "/", "f_add_eq: 2");
-              EXTEND_SVALUE_STRING(lval, sp->u.ob->obname, "f_add_eq: 2");
-              free_object(&sp->u.ob, "f_add_eq: 2");
-            } else {
-              bad_argument(sp, T_OBJECT | T_STRING | T_NUMBER | T_REAL, 2, instruction);
-            }
-            break;
-          case T_NUMBER:
-            if (sp->type == T_NUMBER) {
-              lval->u.number += sp->u.number;
-              lval->subtype = 0;
-              /* both sides are numbers, no freeing required */
-            } else if (sp->type == T_REAL) {
-              /* A statically int/float-typed lvalue never reaches here with
-               * a float rhs -- the compiler already coerced the rhs to int
-               * (rule_expr_assign, grammar_rules_exprs.cc). This is an
-               * untyped lvalue (mixed variable, mapping value): promote it
-               * to float, since op= is the only way such a slot can ever
-               * become one. */
-              LPC_FLOAT result = lval->u.number + sp->u.real;
-              lval->type = T_REAL;
-              lval->u.real = result;
-              /* both sides are numbers, no freeing required */
-            } else {
-              error(
-                  "Left hand side of += is a number (or zero); right side is "
-                  "not a number.\n");
-            }
-            break;
-          case T_REAL:
-            if (sp->type == T_NUMBER) {
-              lval->u.real += sp->u.number;
-              /* both sides are numerics, no freeing required */
-            } else if (sp->type == T_REAL) {
-              lval->u.real += sp->u.real;
-              /* both sides are numerics, no freeing required */
-            } else {
-              error(
-                  "Left hand side of += is a number (or zero); right side is "
-                  "not a number.\n");
-            }
-            break;
-          case T_BUFFER:
-            if (sp->type == T_STRING || sp->type == T_ARRAY) {
-              /* buffer += string appends its raw UTF-8 bytes;
-               * buffer += array of ints 0..255 appends one byte each */
-              buffer_t* conv = svalue_to_buffer_bytes(sp);
-              buffer_t* b = allocate_buffer(lval->u.buf->size + conv->size);
-
-              memcpy(b->item, lval->u.buf->item, lval->u.buf->size);
-              memcpy(b->item + lval->u.buf->size, conv->item, conv->size);
-              free_buffer(conv);
-              free_svalue(sp, "f_add_eq: buffer conv");
-              free_buffer(lval->u.buf);
-              lval->u.buf = b;
-            } else if (sp->type != T_BUFFER) {
-              bad_argument(sp, T_BUFFER | T_STRING | T_ARRAY, 2, instruction);
-            } else {
-              buffer_t* b;
-
-              b = allocate_buffer(lval->u.buf->size + sp->u.buf->size);
-              memcpy(b->item, lval->u.buf->item, lval->u.buf->size);
-              memcpy(b->item + lval->u.buf->size, sp->u.buf->item, sp->u.buf->size);
-              free_buffer(sp->u.buf);
-              free_buffer(lval->u.buf);
-              lval->u.buf = b;
-            }
-            break;
-          case T_ARRAY:
-            if (sp->type != T_ARRAY) {
-              bad_argument(sp, T_ARRAY, 2, instruction);
-            } else {
-              /* add_array now frees the arrays */
-              lval->u.arr = add_array(lval->u.arr, sp->u.arr);
-            }
-            break;
-          case T_MAPPING:
-            if (sp->type != T_MAPPING) {
-              bad_argument(sp, T_MAPPING, 2, instruction);
-            } else {
-              absorb_mapping(lval->u.map, sp->u.map);
-              free_mapping(sp->u.map); /* free RHS */
-              /* LHS not freed because its being reused */
-            }
-            break;
-          default:
-            bad_arg(1, instruction);
-        }
-
-        if (instruction == F_ADD_EQ) { /* not void add_eq */
-          assign_svalue_no_free(sp, lval);
-        } else {
-          /*
-           * but if (void)add_eq then no need to produce an
-           * rvalue
-           */
-          sp--;
+        if (!is_stack_lvalue(sp)) error("Invalid Program: non-lvalue argument to +=.");
+        {
+          PoppedLvalue lv;
+          add_eq_slot(lv.target(), instruction);
         }
         break;
       case F_AND:
@@ -3085,9 +3653,8 @@ void eval_instruction(char* p) {
           }
         } else if (sp->type == T_STRING) {
           // Validate the string up front; iteration state (the EGC cursor)
-          // lives in this loop's own stack slot, NOT in the shared
-          // global_lvalue_codepoint -- nested string foreach used to reset
-          // the shared iterator out from under the outer loop and crash.
+          // lives in this loop's own stack slot. Nested string foreach
+          // used to reset a shared iterator out from under the outer loop.
           bool valid;
           {
             EGCSmartIterator check(sp->u.string, SVALUE_STRLEN(sp));
@@ -3198,20 +3765,17 @@ void eval_instruction(char* p) {
            * multi-codepoint EGC and still iterates, matching string indexing. */
           if (c != 0 && c != -2) {
             if (sp->type == T_REF) {
-              /* Aim the shared codepoint lvalue at THIS loop's current
-               * character -- the same arming/validation as an s[i] lvalue,
-               * so a character that cannot be indexed as a single codepoint
-               * (e.g. a flag emoji) errors cleanly instead of reading as
-               * garbage. Re-arm it every iteration: any string foreach or
-               * string index lvalue in the loop body retargets the shared
-               * state. Reads/writes through the ref hit the loop's own
-               * (stack) copy of the string, so writes never reach the
-               * variable that was iterated -- pinned by
-               * tests/operators/foreach.lpc. */
-              aim_lvalue_codepoint(owner, idx);
-              sp->u.ref->lvalue = &global_lvalue_codepoint_sv;
-              sp->u.ref->codepoint_owner = owner;
-              sp->u.ref->codepoint_index = idx;
+              /* Per-instance box on this ref (issue #1358). Same
+               * validation as s[i]. Writes hit the loop's stack copy of
+               * the string -- pinned by tests/operators/foreach.lpc. */
+              ref_t* r = sp->u.ref;
+              if (r->sv.type == T_LVALUE_CODEPOINT || r->sv.type == T_LVALUE_RANGE) {
+                free_indexed_lvalue(&r->sv);
+              } else {
+                free_svalue(&r->sv, "foreach-string ref");
+              }
+              arm_codepoint_lvalue(&r->sv, owner, idx);
+              r->lvalue = &r->sv;
             } else {
               free_svalue(sp->u.lvalue, "foreach-string");
               sp->u.lvalue->type = T_NUMBER;
@@ -3230,10 +3794,9 @@ void eval_instruction(char* p) {
           if (idx < owner->u.buf->size) {
             if (sp->type == T_REF) {
               /* This loop's ref carries its OWN byte lvalue (in ref->sv),
-               * so it can't alias the shared global_lvalue_byte that b[i]
-               * uses, or another buffer ref loop. Buffers are reference
-               * types, so writes through the ref mutate the iterated buffer
-               * in place, like an array ref loop. */
+               * so it can't alias a b[i] stack slot or another buffer ref
+               * loop. Buffers are reference types, so writes through the
+               * ref mutate the iterated buffer in place. */
               ref_t* r = sp->u.ref;
               r->sv.type = T_LVALUE_BYTE;
               r->sv.subtype = 1; /* buffer bytes may be zero */
@@ -3294,14 +3857,6 @@ void eval_instruction(char* p) {
           /* array, string or buffer */
           sp -= 2;
           if (sp->type == T_STRING) {
-            /* Drop the shared codepoint lvalue only if it still points at
-             * this loop's string slot (about to be popped); an outer string
-             * foreach re-arms its own state on its next iteration. */
-            if (global_lvalue_codepoint.owner == sp) {
-              global_lvalue_codepoint.index = 0;
-              global_lvalue_codepoint.owner = nullptr;
-              global_lvalue_codepoint.iter.reset();
-            }
             free_string_svalue(sp--);
           } else if (sp->type == T_BUFFER) {
             free_buffer((sp--)->u.buf);
@@ -3398,24 +3953,156 @@ void eval_instruction(char* p) {
       }
       case F_ASSIGN:
 #ifdef DEBUG
-        if (sp->type != T_LVALUE) {
+        if (!is_stack_lvalue(sp)) {
           fatal("Bad argument to F_ASSIGN\n");
         }
 #endif
-        assign_value_to_lvalue(sp->u.lvalue, sp - 1, "F_ASSIGN");
-        sp--; /* ignore lvalue */
-        /* rvalue is already in the correct place */
+        assign_through_lvalue();
         break;
       case F_ASSIGN_VALUE: {
-        if (sp->type == T_LVALUE || (sp - 1)->type != T_LVALUE) {
+        /* stack: lvalue, the container keep-alive F_*_EQ pushed, value */
+        if (is_stack_lvalue(sp) || is_stack_lvalue(sp - 1) || !is_stack_lvalue(sp - 2)) {
           error("Invalid Program: bad stack for F_ASSIGN_VALUE.");
         }
         svalue_t* value = sp;
-        svalue_t* lval_slot = sp - 1;
-        assign_value_to_lvalue(lval_slot->u.lvalue, value, "F_ASSIGN_VALUE");
+        svalue_t* lval_slot = sp - 2;
+        svalue_t* dest = lvalue_target(lval_slot);
+        if (is_indexed_lvalue(dest)) {
+          assign_value_to_lvalue(dest, value, "F_ASSIGN_VALUE");
+        } else {
+          assign_svalue(dest, value);
+        }
         free_svalue(lval_slot, "F_ASSIGN_VALUE");
         assign_svalue_no_free(lval_slot, value);
         free_svalue(sp--, "F_ASSIGN_VALUE");
+        /* only now may the container go */
+        free_svalue(sp--, "F_ASSIGN_VALUE keep-alive");
+        break;
+      }
+      case F_ASSIGN_LOCAL: {
+        lval = fp + EXTRACT_UCHAR(pc++);
+        if ((lval - fp) >= csp->num_local_variables) {
+          error("Invalid Program: op F_ASSIGN_LOCAL Tried to assign non-existent local.\n");
+        }
+        assign_svalue(lval, sp);
+        break;
+      }
+      /* Fused stores (issue #1358): the destination is named by operands,
+       * so no lvalue is pushed and nothing re-dispatches on its kind. */
+      case F_LOCAL_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        lval = fp + EXTRACT_UCHAR(pc++);
+        if ((lval - fp) >= csp->num_local_variables) {
+          error("Invalid Program: op F_LOCAL_OP Tried to access non-existent local.\n");
+        }
+        slot_op(op, lval);
+        break;
+      }
+      case F_GLOBAL_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        unsigned short idx = 0;
+        LOAD2(idx, pc);
+        slot_op(op, find_value(idx + variable_index_offset));
+        break;
+      }
+      case F_INDEX_LOCAL_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        lval = fp + EXTRACT_UCHAR(pc++);
+        if ((lval - fp) >= csp->num_local_variables) {
+          error("Invalid Program: op F_INDEX_LOCAL_OP Tried to access non-existent local.\n");
+        }
+        index_slot_op(op, lval);
+        break;
+      }
+      case F_INDEX_GLOBAL_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        unsigned short idx = 0;
+        LOAD2(idx, pc);
+        index_slot_op(op, find_value(idx + variable_index_offset));
+        break;
+      }
+      case F_MEMBER_OP:
+      case F_MEMBER_INDEX_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        int const idx = EXTRACT_UCHAR(pc++);
+        /* stack: [rhs] [index] class -- the class is on top */
+        if (sp->type != T_CLASS) {
+          error("Tried to take a member of something that isn't a class.\n");
+        }
+        array_t* arr = sp->u.arr;
+        if (idx >= arr->size) {
+          error("Class has no corresponding member.\n");
+        }
+        /* Take over the stack's ref and keep the class alive until the op
+         * is done, error or not: it may be a temporary nobody else holds. */
+        sp--;
+        DEFER { free_class(arr); };
+        if (instruction == F_MEMBER_OP) {
+          slot_op(op, arr->item + idx);
+        } else {
+          index_slot_op(op, arr->item + idx);
+        }
+        break;
+      }
+      case F_MAP_MEMBER_OP:
+      case F_MAP_MEMBER_INDEX_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        uint16_t offset;
+        LOAD_SHORT(offset, pc);
+        if (offset >= current_prog->num_strings) {
+          error("Invalid Program: string %d out of range in F_MAP_MEMBER_OP!", offset);
+        }
+        if (sp->type != T_MAPPING) {
+          error("Tried to take a member of something that isn't a mapping.\n");
+        }
+        mapping_t* m = sp->u.map;
+        sp--;
+        DEFER { free_mapping(m); };
+        svalue_t key;
+        key.type = T_STRING;
+        key.subtype = STRING_SHARED;
+        key.u.string = current_prog->strings[offset];
+        svalue_t* slot = find_for_insert(m, &key, 0);
+        if (!slot) {
+          mapping_too_large();
+        }
+        if (instruction == F_MAP_MEMBER_OP) {
+          slot_op(op, slot);
+        } else {
+          index_slot_op(op, slot);
+        }
+        break;
+      }
+      case F_INDEX_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        if (sp->type == T_LVALUE) {
+          /* a plain lvalue owns nothing; resolve it and drop it */
+          svalue_t* container = (sp--)->u.lvalue;
+          index_slot_op(op, container);
+        } else {
+          /* an rvalue container ((x = y)[i]) or a typed lvalue: exactly the
+           * unfused index_lvalue + op */
+          push_indexed_lvalue(0);
+          lvalue_op(op);
+        }
+        break;
+      }
+      case F_ASSIGN_GLOBAL: {
+        unsigned short idx = 0;
+        LOAD2(idx, pc);
+        assign_svalue(find_value(idx + variable_index_offset), sp);
+        break;
+      }
+      case F_VOID_ASSIGN_GLOBAL: {
+        unsigned short idx = 0;
+        LOAD2(idx, pc);
+        lval = find_value(idx + variable_index_offset);
+        if (sp->type != T_INVALID) {
+          free_svalue(lval, "F_VOID_ASSIGN_GLOBAL");
+          *lval = *sp--;
+        } else {
+          sp--;
+        }
         break;
       }
       case F_VOID_ASSIGN_LOCAL:
@@ -3452,45 +4139,13 @@ void eval_instruction(char* p) {
         break;
       case F_VOID_ASSIGN:
 #ifdef DEBUG
-        if (sp->type != T_LVALUE) {
+        if (!is_stack_lvalue(sp)) {
           fatal("Bad argument to F_VOID_ASSIGN\n");
         }
 #endif
-        lval = (sp--)->u.lvalue;
-        if (sp->type != T_INVALID) {
-          switch (lval->type) {
-            case T_LVALUE_BYTE: {
-              if (sp->type != T_NUMBER) {
-                error("Illegal rhs to byte lvalue\n");
-              } else {
-                LPC_INT n = (sp--)->u.number;
-                if (n < 0 || n > 255) {
-                  error("Buffer byte value out of range: must be 0..255.\n");
-                }
-                *lval->u.lvalue_byte = static_cast<unsigned char>(n);
-              }
-              break;
-            }
-            case T_LVALUE_RANGE: {
-              copy_lvalue_range(sp--);
-              break;
-            }
-            case T_LVALUE_CODEPOINT: {
-              if (sp->type != T_NUMBER) {
-                error("Illegal rhs to byte lvalue\n");
-              }
-              UChar32 newc = sp->u.number;
-              assign_lvalue_codepoint([=](UChar32 c) { return newc; });
-              pop_stack();
-              break;
-            }
-            default: {
-              free_svalue(lval, "F_VOID_ASSIGN : 3");
-              *lval = *sp--;
-            }
-          }
-        } else {
-          sp--;
+        {
+          PoppedLvalue lv;
+          void_assign_slot(lv.target());
         }
         break;
 #ifdef DEBUG
@@ -3530,6 +4185,42 @@ void eval_instruction(char* p) {
         DEBUG_CHECK(!progp || !funcp, "BUG: Invalid Program or Illegal function index.");
         pushed_args = fill_default_args(progp, funcp, funflags, pushed_args);
 
+        if (g_hook_mask & (HOOK_MASK_LPC_FUNC_ENTRY | HOOK_MASK_LPC_FUNC_AROUND)) {
+          const char* fname = funcp->funcname;
+          if (g_hook_mask & HOOK_MASK_LPC_FUNC_ENTRY) {
+            svalue_t answered{};
+            HookGateResult gr = hook_dispatch_function_before(current_object, fname, "local",
+                                                              pushed_args, &answered);
+            if (gr == HookGateResult::Answered) {
+              pop_n_elems(pushed_args);
+              push_svalue(&answered);
+              free_svalue(&answered, "function hook answer");
+              break;
+            }
+            if (gr == HookGateResult::Refuse) {
+              pop_n_elems(pushed_args);
+              if (answered.type == T_STRING) {
+                char buf[1024];
+                size_t n = SVALUE_STRLEN(&answered);
+                if (n >= sizeof(buf)) {
+                  n = sizeof(buf) - 1;
+                }
+                memcpy(buf, answered.u.string, n);
+                buf[n] = '\0';
+                free_svalue(&answered, "function hook refuse");
+                error("%s", buf);
+              }
+              free_svalue(&answered, "function hook refuse");
+              error("Function call refused by hook.\n");
+            }
+          }
+          if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
+              hook_dispatch_function_around(current_object, fname, "local", pushed_args, progp,
+                                            funcp->address, funcp)) {
+            break;
+          }
+        }
+
         /* Save all important global stack machine registers */
         push_control_stack(FRAME_FUNCTION);
         current_prog = current_object->prog;
@@ -3542,6 +4233,9 @@ void eval_instruction(char* p) {
         csp->num_local_variables = pushed_args;
         auto* funp = setup_new_frame(offset);
         csp->pc = pc; /* The corrected return address */
+        if (g_hook_mask & HOOK_MASK_LPC_FUNC_AFTER) {
+          hooks_mark_frame_for_after(current_object);
+        }
         if (funflags & FUNC_ASYNC) {
           /* run the coroutine body in its own nested interpreter; it
            * pushes the result promise and restores this frame's state */
@@ -3569,6 +4263,8 @@ void eval_instruction(char* p) {
          * F_CALL_FUNCTION_BY_ADDRESS -- this path used to skip them, so the
          * parent function ran with zeros instead of its declared defaults. */
         bool inherited_is_async = false;
+        program_t* inh_def_prog = nullptr;
+        function_t* inh_def_funp = nullptr;
         {
           int roff = offset;
           if (temp_prog->function_flags[roff] & FUNC_ALIAS) {
@@ -3579,9 +4275,47 @@ void eval_instruction(char* p) {
           if (!(rflags & (FUNC_PROTOTYPE | FUNC_UNDEFINED))) {
             auto result = get_function_at_index(temp_prog, roff);
             if (result.first != nullptr) {
-              pushed_args = fill_default_args(
-                  result.first, &result.first->function_table[result.second], rflags, pushed_args);
+              inh_def_prog = result.first;
+              inh_def_funp = &result.first->function_table[result.second];
+              pushed_args = fill_default_args(inh_def_prog, inh_def_funp, rflags, pushed_args);
             }
+          }
+        }
+
+        if (inh_def_funp &&
+            (g_hook_mask & (HOOK_MASK_LPC_FUNC_ENTRY | HOOK_MASK_LPC_FUNC_AROUND))) {
+          const char* fname = inh_def_funp->funcname;
+          if (g_hook_mask & HOOK_MASK_LPC_FUNC_ENTRY) {
+            svalue_t answered{};
+            HookGateResult gr = hook_dispatch_function_before(current_object, fname, "local",
+                                                              pushed_args, &answered);
+            if (gr == HookGateResult::Answered) {
+              pop_n_elems(pushed_args);
+              push_svalue(&answered);
+              free_svalue(&answered, "function hook answer");
+              break;
+            }
+            if (gr == HookGateResult::Refuse) {
+              pop_n_elems(pushed_args);
+              if (answered.type == T_STRING) {
+                char buf[1024];
+                size_t n = SVALUE_STRLEN(&answered);
+                if (n >= sizeof(buf)) {
+                  n = sizeof(buf) - 1;
+                }
+                memcpy(buf, answered.u.string, n);
+                buf[n] = '\0';
+                free_svalue(&answered, "function hook refuse");
+                error("%s", buf);
+              }
+              free_svalue(&answered, "function hook refuse");
+              error("Function call refused by hook.\n");
+            }
+          }
+          if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
+              hook_dispatch_function_around(current_object, fname, "local", pushed_args,
+                                            inh_def_prog, inh_def_funp->address, inh_def_funp)) {
+            break;
           }
         }
 
@@ -3597,6 +4331,9 @@ void eval_instruction(char* p) {
 
         funp = setup_inherited_frame(offset);
         csp->pc = pc;
+        if (g_hook_mask & HOOK_MASK_LPC_FUNC_AFTER) {
+          hooks_mark_frame_for_after(current_object);
+        }
         if (inherited_is_async) {
           run_async_function(current_prog->program + funp->address, funp);
           break;
@@ -3623,62 +4360,18 @@ void eval_instruction(char* p) {
         push_number(1);
         break;
       case F_PRE_DEC:
-        if (sp->type != T_LVALUE) error("Invalid Program: non-lvalue argument to --.");
-        lval = sp->u.lvalue;
-        switch (lval->type) {
-          case T_NUMBER:
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = --(lval->u.number);
-            break;
-          case T_REAL:
-            sp->type = T_REAL;
-            sp->u.real = --(lval->u.real);
-            break;
-          case T_LVALUE_BYTE:
-            if (*lval->u.lvalue_byte == 0) {
-              error("Buffer byte value out of range: must be 0..255.\n");
-            }
-            if (lval->subtype == 0 && *lval->u.lvalue_byte == '\x1') {
-              error("Strings cannot contain 0 bytes.\n");
-            }
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = --(*lval->u.lvalue_byte);
-            break;
-          case T_LVALUE_CODEPOINT: {
-            LPC_INT newval = 0;
-            assign_lvalue_codepoint([&newval](UChar32 c) { return newval = --c; });
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = newval;
-            break;
-          }
-          default:
-            error("-- of non-numeric argument\n");
+        if (!is_stack_lvalue(sp)) error("Invalid Program: non-lvalue argument to --.");
+        {
+          /* the result replaces the lvalue's own stack slot */
+          PoppedLvalue lv(PoppedLvalue::Steal);
+          incdec_slot(lv.target(), instruction, sp);
         }
         break;
       case F_DEC:
-        if (sp->type != T_LVALUE) error("Invalid Program: non-lvalue argument to --.");
-        lval = (sp--)->u.lvalue;
-        switch (lval->type) {
-          case T_NUMBER:
-            lval->u.number--;
-            break;
-          case T_REAL:
-            lval->u.real--;
-            break;
-          case T_LVALUE_BYTE:
-            if (*lval->u.lvalue_byte == 0) {
-              error("Buffer byte value out of range: must be 0..255.\n");
-            }
-            --(*lval->u.lvalue_byte);
-            break;
-          case T_LVALUE_CODEPOINT:
-            assign_lvalue_codepoint([](UChar32 c) { return c - 1; });
-            break;
-          default:
-            error("-- of non-numeric argument\n");
+        if (!is_stack_lvalue(sp)) error("Invalid Program: non-lvalue argument to --.");
+        {
+          PoppedLvalue lv;
+          incdec_slot(lv.target(), instruction, nullptr);
         }
         break;
       case F_DIVIDE: {
@@ -3760,36 +4453,11 @@ void eval_instruction(char* p) {
         break;
       }
       case F_PRE_INC:
-        if (sp->type != T_LVALUE) error("Invalid Program: non-lvalue argument to ++.");
-        lval = sp->u.lvalue;
-        switch (lval->type) {
-          case T_NUMBER:
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = ++lval->u.number;
-            break;
-          case T_REAL:
-            sp->type = T_REAL;
-            sp->u.real = ++lval->u.real;
-            break;
-          case T_LVALUE_BYTE:
-            if (*lval->u.lvalue_byte == 255) {
-              error("Buffer byte value out of range: must be 0..255.\n");
-            }
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = ++*lval->u.lvalue_byte;
-            break;
-          case T_LVALUE_CODEPOINT: {
-            LPC_INT newval = 0;
-            assign_lvalue_codepoint([&newval](UChar32 c) { return newval = ++c; });
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = newval;
-            break;
-          }
-          default:
-            error("++ of non-numeric argument\n");
+        if (!is_stack_lvalue(sp)) error("Invalid Program: non-lvalue argument to ++.");
+        {
+          /* the result replaces the lvalue's own stack slot */
+          PoppedLvalue lv(PoppedLvalue::Steal);
+          incdec_slot(lv.target(), instruction, sp);
         }
         break;
       case F_MEMBER: {
@@ -3828,7 +4496,18 @@ void eval_instruction(char* p) {
         lv_owner_type = T_CLASS;
         lv_owner = reinterpret_cast<refed_t*>(arr);
 #endif
-        free_class(arr);
+        /* The stack's reference must outlive the store: free_class() on a
+         * ref-1 temporary (f()->arr[0] = v) freed the class the lvalue above
+         * points into before the store wrote through it -- a heap
+         * use-after-free. Park the last reference instead (see
+         * park_lvalue_owner); any other reference is simply dropped. The
+         * direct and one-level shapes compile to F_MEMBER_OP /
+         * F_MEMBER_INDEX_OP, which hold the class for the op instead. */
+        if (arr->ref == 1) {
+          park_lvalue_owner(T_CLASS, reinterpret_cast<refed_t*>(arr));
+        } else {
+          arr->ref--;
+        }
         break;
       }
       case F_MAP_MEMBER: {
@@ -3893,11 +4572,15 @@ void eval_instruction(char* p) {
         lv_owner_type = T_MAPPING;
         lv_owner = reinterpret_cast<refed_t*>(m);
 #endif
-        /* Drop the stack's ref WITHOUT the possible dealloc (matching
-         * push_indexed_lvalue's mapping branch): free_mapping() on a ref-1
-         * temporary (e.g. f()->key = v) would free the node the lvalue
-         * above points into before the assignment writes through it. */
-        m->ref--;
+        /* As F_MEMBER_LVALUE: free_mapping() on a ref-1 temporary
+         * (f().key[<1] = v) would free the node the lvalue above points into
+         * before the assignment writes through it, and merely dropping the
+         * count leaked it. */
+        if (m->ref == 1) {
+          park_lvalue_owner(T_MAPPING, reinterpret_cast<refed_t*>(m));
+        } else {
+          m->ref--;
+        }
         break;
       }
       case F_INDEX:
@@ -3992,7 +4675,7 @@ void eval_instruction(char* p) {
             }
 
             i = sp->u.buf->size - (sp - 1)->u.number;
-            if ((i > sp->u.buf->size) || (i < 0)) {
+            if ((i >= sp->u.buf->size) || (i < 0)) {
               error("Buffer index out of bounds.\n");
             }
 
@@ -4216,75 +4899,19 @@ void eval_instruction(char* p) {
         pop_stack();
         break;
       case F_POST_DEC:
-        if (sp->type != T_LVALUE) error("Invalid Program: non-lvalue argument to --.");
-        lval = sp->u.lvalue;
-        switch (lval->type) {
-          case T_NUMBER:
-            sp->type = T_NUMBER;
-            sp->u.number = lval->u.number--;
-            sp->subtype = 0;
-            break;
-          case T_REAL:
-            sp->type = T_REAL;
-            sp->u.real = lval->u.real--;
-            break;
-          case T_LVALUE_BYTE:
-            if (*lval->u.lvalue_byte == 0) {
-              error("Buffer byte value out of range: must be 0..255.\n");
-            }
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = (*lval->u.lvalue_byte)--;
-            break;
-          case T_LVALUE_CODEPOINT: {
-            LPC_INT oldval = 0;
-            assign_lvalue_codepoint([&oldval](UChar32 c) {
-              oldval = c;
-              return --c;
-            });
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = oldval;
-            break;
-          }
-          default:
-            error("-- of non-numeric argument\n");
+        if (!is_stack_lvalue(sp)) error("Invalid Program: non-lvalue argument to --.");
+        {
+          /* the result replaces the lvalue's own stack slot */
+          PoppedLvalue lv(PoppedLvalue::Steal);
+          incdec_slot(lv.target(), instruction, sp);
         }
         break;
       case F_POST_INC:
-        if (sp->type != T_LVALUE) error("Invalid Program: non-lvalue argument to ++.");
-        lval = sp->u.lvalue;
-        switch (lval->type) {
-          case T_NUMBER:
-            sp->type = T_NUMBER;
-            sp->u.number = lval->u.number++;
-            sp->subtype = 0;
-            break;
-          case T_REAL:
-            sp->type = T_REAL;
-            sp->u.real = lval->u.real++;
-            break;
-          case T_LVALUE_BYTE:
-            if (*lval->u.lvalue_byte == 255) {
-              error("Buffer byte value out of range: must be 0..255.\n");
-            }
-            sp->type = T_NUMBER;
-            sp->u.number = (*lval->u.lvalue_byte)++;
-            sp->subtype = 0;
-            break;
-          case T_LVALUE_CODEPOINT: {
-            LPC_INT oldval = 0;
-            assign_lvalue_codepoint([&oldval](UChar32 c) {
-              oldval = c;
-              return c + 1;
-            });
-            sp->type = T_NUMBER;
-            sp->subtype = 0;
-            sp->u.number = oldval;
-            break;
-          }
-          default:
-            error("++ of non-numeric argument\n");
+        if (!is_stack_lvalue(sp)) error("Invalid Program: non-lvalue argument to ++.");
+        {
+          /* the result replaces the lvalue's own stack slot */
+          PoppedLvalue lv(PoppedLvalue::Steal);
+          incdec_slot(lv.target(), instruction, sp);
         }
         break;
       case F_GLOBAL_LVALUE: {
@@ -4293,6 +4920,9 @@ void eval_instruction(char* p) {
         STACK_INC;
         sp->type = T_LVALUE;
         sp->u.lvalue = find_value(idx + variable_index_offset);
+#ifdef REF_RESERVED_WORD
+        lv_owner_type = 0; /* nor does an object variable */
+#endif
         break;
       }
       case F_INDEX_LVALUE:
@@ -4366,6 +4996,11 @@ void eval_instruction(char* p) {
 
         DEBUG_CHECK(sp != fp, "Bad stack at F_RETURN_ZERO\n");
         *sp = const0;
+        if ((csp->framekind & (FRAME_MASK | FRAME_HOOKED)) == (FRAME_FUNCTION | FRAME_HOOKED)) {
+          const char* fname = current_prog->function_table[csp->fr.table_index].funcname;
+          object_t* tob = csp->hook_target ? csp->hook_target : current_object;
+          hook_dispatch_function_after(tob, fname, origin_to_name(caller_type), 0);
+        }
         pop_control_stack();
         /* The control stack was popped just before */
         if (csp[1].framekind & (FRAME_EXTERNAL | FRAME_RETURNED_FROM_CATCH)) {
@@ -4394,6 +5029,11 @@ void eval_instruction(char* p) {
           DEBUG_CHECK(sp != fp, "Bad stack at F_RETURN\n");
           *sp = sv; /* This way, the same ref counts are
                      * maintained */
+        }
+        if ((csp->framekind & (FRAME_MASK | FRAME_HOOKED)) == (FRAME_FUNCTION | FRAME_HOOKED)) {
+          const char* fname = current_prog->function_table[csp->fr.table_index].funcname;
+          object_t* tob = csp->hook_target ? csp->hook_target : current_object;
+          hook_dispatch_function_after(tob, fname, origin_to_name(caller_type), 0);
         }
         pop_control_stack();
         /* The control stack was popped just before */
@@ -4579,32 +5219,32 @@ void eval_instruction(char* p) {
         int type = sp->u.number;
         pop_stack();
         if (sp->type != type && !(sp->type == T_NUMBER && sp->u.number == 0) &&
-            !(sp->type == T_LVALUE)) {
+            !is_stack_lvalue(sp)) {
           error("Trying to put %s in %s\n", type_name(sp->type), type_name(type));
         }
         break;
       }
 #define CALL_THE_EFUN goto call_the_efun
       case F_EFUN0:
-        st_num_arg = 0;
+        num_arg = 0;
         LOAD_SHORT(instruction, pc);
         CALL_THE_EFUN;
         break;
       case F_EFUN1:
-        st_num_arg = 1;
+        num_arg = 1;
         LOAD_SHORT(instruction, pc);
         CHECK_TYPES(sp, instrs[instruction].type[0], 1, instruction);
         CALL_THE_EFUN;
         break;
       case F_EFUN2:
-        st_num_arg = 2;
+        num_arg = 2;
         LOAD_SHORT(instruction, pc);
         CHECK_TYPES(sp - 1, instrs[instruction].type[0], 1, instruction);
         CHECK_TYPES(sp, instrs[instruction].type[1], 2, instruction);
         CALL_THE_EFUN;
         break;
       case F_EFUN3:
-        st_num_arg = 3;
+        num_arg = 3;
         LOAD_SHORT(instruction, pc);
         CHECK_TYPES(sp - 2, instrs[instruction].type[0], 1, instruction);
         CHECK_TYPES(sp - 1, instrs[instruction].type[1], 2, instruction);
@@ -4613,21 +5253,21 @@ void eval_instruction(char* p) {
         break;
       case F_EFUNV: {
         LOAD_SHORT(instruction, pc);
-        st_num_arg = EXTRACT_UCHAR(pc++) + num_varargs;
+        num_arg = EXTRACT_UCHAR(pc++) + num_varargs;
         num_varargs = 0;
 
-        if (st_num_arg < instrs[instruction].min_arg) {
+        if (num_arg < instrs[instruction].min_arg) {
           error("Too few arguments to EFUN %s()\n", instrs[instruction].name);
-        } else if (instrs[instruction].max_arg != -1 && st_num_arg > instrs[instruction].max_arg) {
+        } else if (instrs[instruction].max_arg != -1 && num_arg > instrs[instruction].max_arg) {
           error("Too many arguments to EFUN %s()\n", instrs[instruction].name);
         }
 
         auto* argtype_ptr = &efun_arg_etypes[instrs[instruction].arg_index];
-        for (i = 1; i <= st_num_arg; i++) {
+        for (i = 1; i <= num_arg; i++) {
           if (i > instrs[instruction].min_arg - 1 && *argtype_ptr == 0) {
             break;
           }
-          auto* actual_value = sp - st_num_arg + i;
+          auto* actual_value = sp - num_arg + i;
           auto actual_type = actual_value->type;
           auto* argtype_ptr_start = argtype_ptr;
           while (*argtype_ptr != 0) {
@@ -4659,27 +5299,51 @@ void eval_instruction(char* p) {
         if (instruction < EFUN_BASE || instruction > NUM_OPCODES) {
           fatal("wrong!");
         }
-        if (instrs[instruction].ret_type == TYPE_NOVALUE) {
-          expected_stack = sp - st_num_arg;
-        } else {
-          expected_stack = sp - st_num_arg + 1;
-        }
-        num_arg = st_num_arg;
+#endif
+#ifdef DEBUG
+        /* The efun replaces its arguments with its result (none if void).
+         * Every build checks the window as the efun returns
+         * (EfunArgs::finish()); this re-check guards the generated thunks. */
+        expected_stack = sp - num_arg + (instrs[instruction].ret_type == TYPE_NOVALUE ? 0 : 1);
 #endif
         {
-          if (Tracer::enabled() && CONFIG_INT(__RC_TRACE_CONTEXT__)) {
-            trace_context["args"] = get_trace_args(sp, st_num_arg);
+          const char* ename = instrs[instruction].name;
+          int const efun_nargs = num_arg;
+          object_t* efun_filter_ob = nullptr;
+          if (g_hook_mask & HOOK_MASK_EFUN) {
+            svalue_t answered{};
+            HookGateResult gr =
+                hook_dispatch_efun_before(ename, efun_nargs, &answered, &efun_filter_ob);
+            if (gr == HookGateResult::Refuse) {
+              pop_n_elems(efun_nargs);
+              free_svalue(&answered, "efun hook refuse");
+              if (instrs[instruction].ret_type != TYPE_NOVALUE) {
+                push_number(0);
+              }
+#ifdef DEBUG
+              expected_stack = sp; /* we shaped the stack */
+#endif
+              break;
+            }
+            free_svalue(&answered, "efun hook");
           }
 
-          ScopedTracer _efun_tracer(instrs[instruction].name, EventCategory::LPC_EFUN,
-                                    [&] { return trace_context; });
-          (*efun_table[instruction - EFUN_BASE])();
+          if (Tracer::enabled() && CONFIG_INT(__RC_TRACE_CONTEXT__)) {
+            trace_context["args"] = get_trace_args(sp, num_arg);
+          }
+
+          ScopedTracer _efun_tracer(ename, EventCategory::LPC_EFUN, [&] { return trace_context; });
+          (*efun_table[instruction - EFUN_BASE])(num_arg);
+
+          if (g_hook_mask & HOOK_MASK_EFUN) {
+            hook_dispatch_efun_after(ename, efun_filter_ob,
+                                     instrs[instruction].ret_type != TYPE_NOVALUE ? sp : nullptr);
+          }
         }
 
 #ifdef DEBUG
         if (expected_stack != sp) {
-          fatal("Bad sp %p (should be %p) after calling efun '%s', num arg %d.\n", sp,
-                expected_stack, instrs[instruction].name, num_arg);
+          efun_stack_mismatch(instrs[instruction].name, num_arg, sp - expected_stack);
         }
 #endif
     } /* switch (instruction) */
@@ -4704,6 +5368,14 @@ void eval_instruction(char* p) {
 
 static void do_catch(char* pc, unsigned int new_pc_offset) {
   error_context_t econ;
+#ifdef DEBUG
+  /* See control_stack_t::save_temporaries. The unwind below pops the value
+   * stack back to this point, so any foreach temporaries the erroring code
+   * had open go with it; without putting the counter back, a
+   * catch(foreach { error(); }) left it elevated for the rest of the
+   * process and break_point() silently stopped checking. */
+  int const saved_temporaries = stack_in_use_as_temporary;
+#endif
 
   /*
    * Save some global variables that must be restored separately after a
@@ -4725,6 +5397,9 @@ static void do_catch(char* pc, unsigned int new_pc_offset) {
      * must be restored manually here.
      */
     restore_context(&econ);
+#ifdef DEBUG
+    stack_in_use_as_temporary = saved_temporaries;
+#endif
     STACK_INC;
     *sp = catch_value;
     catch_value = const1;
@@ -4944,6 +5619,8 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
   /* Direct calls (simul_efuns, heart_beat) must fill default arguments too;
    * simul_efuns with defaults used to run with zeros. */
   bool is_async = false;
+  program_t* def_prog = nullptr;
+  function_t* def_funp = nullptr;
   {
     int roff = offset;
     if (prog->function_flags[roff] & FUNC_ALIAS) {
@@ -4954,11 +5631,49 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
     if (!(rflags & (FUNC_PROTOTYPE | FUNC_UNDEFINED))) {
       auto result = get_function_at_index(prog, roff);
       if (result.first != nullptr) {
-        num_arg = fill_default_args(result.first, &result.first->function_table[result.second],
-                                    rflags, num_arg);
+        def_prog = result.first;
+        def_funp = &result.first->function_table[result.second];
+        num_arg = fill_default_args(def_prog, def_funp, rflags, num_arg);
       }
     }
   }
+
+  if (def_funp && (g_hook_mask & (HOOK_MASK_LPC_FUNC_ENTRY | HOOK_MASK_LPC_FUNC_AROUND))) {
+    const char* fname = def_funp->funcname;
+    const char* oname = origin_to_name(origin);
+    if (g_hook_mask & HOOK_MASK_LPC_FUNC_ENTRY) {
+      svalue_t answered{};
+      HookGateResult gr = hook_dispatch_function_before(ob, fname, oname, num_arg, &answered);
+      if (gr == HookGateResult::Answered) {
+        pop_n_elems(num_arg);
+        push_svalue(&answered);
+        free_svalue(&answered, "function hook answer");
+        return;
+      }
+      if (gr == HookGateResult::Refuse) {
+        pop_n_elems(num_arg);
+        if (answered.type == T_STRING) {
+          char buf[1024];
+          size_t n = SVALUE_STRLEN(&answered);
+          if (n >= sizeof(buf)) {
+            n = sizeof(buf) - 1;
+          }
+          memcpy(buf, answered.u.string, n);
+          buf[n] = '\0';
+          free_svalue(&answered, "function hook refuse");
+          error("%s", buf);
+        }
+        free_svalue(&answered, "function hook refuse");
+        error("Function call refused by hook.\n");
+      }
+    }
+    if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
+        hook_dispatch_function_around(ob, fname, oname, num_arg, def_prog, def_funp->address,
+                                      def_funp)) {
+      return;
+    }
+  }
+
   push_control_stack(FRAME_FUNCTION | FRAME_OB_CHANGE);
   caller_type = origin;
   csp->num_local_variables = num_arg;
@@ -4969,6 +5684,9 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
   /* Same treatment as the other call paths: an async simul_efun (this is
    * also the FP_SIMUL route) must yield a promise and be able to await,
    * not run its body as an ordinary call and return a plain value. */
+  if (g_hook_mask & HOOK_MASK_LPC_FUNC_AFTER) {
+    hooks_mark_frame_for_after(ob);
+  }
   if (is_async) {
     csp->framekind |= FRAME_ASYNC;
     run_async_function(current_prog->program + funp->address, funp);
@@ -4977,9 +5695,9 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
   call_program(current_prog, funp->address);
 }
 
-void translate_absolute_line(int abs_line, unsigned short* file_info, int* ret_file,
-                             int* ret_line, unsigned short* end) {
-  unsigned short *p1, *p2;
+void translate_absolute_line(int abs_line, lpc_file_info_t* file_info, int* ret_file,
+                             int* ret_line, lpc_file_info_t* end) {
+  lpc_file_info_t *p1, *p2;
   int file;
   int line_tmp = abs_line;
 
@@ -5597,6 +6315,7 @@ void remove_object_from_stack(object_t* ob) {
     svp->type = T_NUMBER;
     svp->u.number = 0;
   }
+  hooks_remove_object_from_suspended_stacks(ob);
 }
 
 int strpref(const char* p, const char* s) {
@@ -5615,6 +6334,13 @@ void mark_stack() {
   for (sv = start_of_stack; sv <= sp; sv++) {
     mark_svalue(sv);
   }
+  hooks_for_each_suspended_stack(
+      [](svalue_t* start, svalue_t* end_inclusive, void*) {
+        for (svalue_t* s = start; s <= end_inclusive; s++) {
+          mark_svalue(s);
+        }
+      },
+      nullptr, nullptr);
 }
 #endif
 

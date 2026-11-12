@@ -10,6 +10,7 @@
 
 #include "comm.h"
 #include "vm/internal/apply.h"
+#include "vm/internal/base/efun_args.h"
 #include "vm/internal/base/interpret.h"
 #include "vm/internal/base/machine.h"
 #include "vm/internal/base/object.h"
@@ -153,11 +154,11 @@ CompileServiceResponse execute_dev_test_request(const CompileServiceRequest &req
     return response;
   }
 
-  svalue_t *ret = nullptr;
+  vm::CallResult ret(vm::CallResult::kNotFound);
   save_context(&econ);
   save_command_giver(nullptr);
   try {
-    ret = apply("dev_test", target_ob, 0, ORIGIN_DRIVER);
+    ret = vm::Call().apply("dev_test", target_ob, ORIGIN_DRIVER);
   } catch (...) {
     restore_context(&econ);
   }

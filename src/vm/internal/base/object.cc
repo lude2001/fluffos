@@ -24,7 +24,9 @@ typedef void* gzFile;  // dead parameter slot; compressed-save paths compile out
 #include "comm.h"                    // add_message FIXME: reverse API
 #include "vm/internal/apply.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "vm/internal/eval_limit.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/otable.h"  // FIXME:
 #include "vm/internal/master.h"
 #include "vm/internal/simulate.h"
@@ -37,8 +39,8 @@ namespace fs = ghc::filesystem;
 #include "packages/core/heartbeat.h"  // for set_heart_beat.
 #include "packages/core/file.h"       // for check_valid_path
 
-#ifdef PACKAGE_SOCKETS
-#include "packages/sockets/socket_efuns.h"  // for check_valid_path
+#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
+#include "packages/sockets/socket_efuns.h"  // for close_referencing_sockets
 #endif
 
 // Only point at has_cycle() when the contrib package actually provides it.
@@ -67,7 +69,7 @@ int valid_hide(object_t* obj) {
   }
   push_object(obj);
   ret = safe_apply_master_ob(APPLY_VALID_HIDE, 1);
-  return MASTER_APPROVED(ret, "valid_hide");
+  return master_approved(ret, "valid_hide");
 }
 #endif
 
@@ -1666,11 +1668,12 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
 
   push_malloced_string(name); /* errors */
 
-  file = check_valid_path(name, ob, "save_object", 1);
+  vm::Value filev = check_valid_path(name, ob, "save_object", 1);
   free_string_svalue(sp--);
-  if (!file) {
+  if (!filev.is(T_STRING)) {
     error("Denied write permission in save_object().\n");
   }
+  file = filev->u.string;
 
   // Record the program's ACTUAL source file (carries the real .lpc/.c
   // extension) instead of guessing an extension onto the object name.
@@ -1694,13 +1697,19 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
       error("Could not open /%s for a save.\n", tmp_name);
     }
     if (!gzprintf(gzf, "#/%s\n", ob->prog->filename)) {
-      error("Could not open /%s for a save.\n", tmp_name);
+      // error() throws; close the handle first or it leaks for good.
+      gzclose(gzf);
+      error("Could not write to /%s for a save.\n", tmp_name);
     }
   } else
 #endif
   {
-    if (!(f = fopen(tmp_name, "wb")) || fprintf(f, "#/%s\n", save_name) < 0) {
+    if (!(f = fopen(tmp_name, "wb"))) {
       error("Could not open /%s for a save.\n", tmp_name);
+    }
+    if (fprintf(f, "#/%s\n", save_name) < 0) {
+      fclose(f);
+      error("Could not write to /%s for a save.\n", tmp_name);
     }
   }
   v = ob->variables;
@@ -1731,6 +1740,9 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
                     error_code.value(), error_code.message().c_str());
       std::remove(tmp_name);
       debug_message("Failed to save object!\n");
+      // The save file was never created: report the failure to the caller
+      // instead of returning the byte count as a success.
+      success = 0;
     } else if (save_compressed) {
       char buf[1024];
       // When compressed, unlink the uncompressed name too.
@@ -1867,10 +1879,11 @@ int restore_object(object_t* ob, const char* file, int noclear) {
 #endif
 
   // valid read permission.
-  file = check_valid_path(filename.c_str(), ob, "restore_object", 0);
-  if (!file) {
+  vm::Value filev = check_valid_path(filename.c_str(), ob, "restore_object", 0);
+  if (!filev.is(T_STRING)) {
     error("restore_object: read permission denied: %s.\n", filename.c_str());
   }
+  file = filev->u.string;
 
   // With zlib these reads go through gzopen, which transparently handles
   // both gzip'd and plain save files; without it, plain stdio.
@@ -1916,6 +1929,12 @@ int restore_object(object_t* ob, const char* file, int noclear) {
     // Avoid use up all memory.
     if (bytes_read == chunk) {
       if (buf.size() >= max_memory) {
+        // error() throws; close the handle first or it leaks for good.
+#ifdef HAVE_ZLIB
+        gzclose(gzf);
+#else
+        fclose(gzf);
+#endif
         error("restore_object: Maximum memory limit %d reached trying to read file: %s.\n",
               max_memory, file);
       }
@@ -2170,6 +2189,10 @@ void call_create(object_t* ob, int num_arg) {
   }
 
   apply(APPLY_CREATE, ob, num_arg, ORIGIN_DRIVER);
+
+  if ((g_hook_mask & HOOK_MASK_OBJECT_CREATE) && !(ob->flags & O_DESTRUCTED)) {
+    hook_dispatch_object_create(ob);
+  }
 
   ob->flags |= O_RESET_STATE;
 }

@@ -41,13 +41,16 @@ jobs:
             mingw-w64-x86_64-zlib
             mingw-w64-x86_64-zstd
             mingw-w64-x86_64-curl
-            mingw-w64-x86_64-pcre
+            mingw-w64-x86_64-pcre2
+            mingw-w64-x86_64-libffi
+            mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-icu
             mingw-w64-x86_64-sqlite3
             mingw-w64-x86_64-jemalloc
             mingw-w64-x86_64-openssl
             mingw-w64-x86_64-libmariadbclient
             bison
+            flex
             git
             make
 
@@ -125,10 +128,10 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install -y build-essential autoconf automake bison expect \
-            libmysqlclient-dev libpcre3-dev libpq-dev libsqlite3-dev \
+          sudo apt install -y build-essential autoconf automake bison flex expect \
+            libmysqlclient-dev libpcre2-dev libpq-dev libsqlite3-dev \
             libssl-dev libtool libz-dev telnet libgtest-dev libjemalloc-dev \
-            libicu-dev
+            libicu-dev pkg-config libffi-dev
 
       - name: Configure
         run: |
@@ -195,6 +198,7 @@ jobs:
             ca-certificates \
             cmake \
             expect \
+            flex \
             file \
             git \
             libffi-dev \
@@ -202,7 +206,7 @@ jobs:
             libicu-dev \
             libjemalloc-dev \
             libmysqlclient-dev \
-            libpcre3-dev \
+            libpcre2-dev \
             libsqlite3-dev \
             libssl-dev \
             libtool \
@@ -230,7 +234,7 @@ jobs:
             /usr/lib/x86_64-linux-gnu/libz.a
             /usr/lib/x86_64-linux-gnu/libzstd.a
             /usr/lib/x86_64-linux-gnu/libjemalloc.a
-            /usr/lib/x86_64-linux-gnu/libpcre.a
+            /usr/lib/x86_64-linux-gnu/libpcre2-8.a
             /usr/lib/x86_64-linux-gnu/libicuuc.a
             /usr/lib/x86_64-linux-gnu/libicudata.a
           )
@@ -358,8 +362,8 @@ jobs:
         env:
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
         run: |
-          brew install cmake pkg-config pcre libgcrypt openssl jemalloc icu4c \
-            mysql sqlite3 googletest
+          brew install cmake pkg-config pcre2 libgcrypt openssl jemalloc icu4c \
+            mysql sqlite3 googletest libffi
 
       - name: Configure
         env:

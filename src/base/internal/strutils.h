@@ -12,6 +12,8 @@
 #include <cctype>
 #include <locale>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "base/internal/EGCIterator.h"
 
@@ -22,18 +24,11 @@
 /// @param chars characters to be removed, defaults to whitespace
 ///
 /// @return returns trimmed string
+///
+/// `chars` is a set of Unicode scalar values, not raw bytes (issue #1401).
+/// One UTF-8 walk; no ASCII find_*_not_of twin.
 // --------------------------------------------------------------------------
-inline std::string& ltrim(std::string&& str, const std::string& chars = "\t\n\v\f\r ") {
-  str.erase(0, str.find_first_not_of(chars));
-  return str;
-}
-
-inline std::string ltrim(const std::string& str, const std::string& chars = "\t\n\v\f\r ") {
-  std::string ret{str};
-
-  ret.erase(0, str.find_first_not_of(chars));
-  return ret;
-}
+std::string ltrim(const std::string& str, const std::string& chars = "\t\n\v\f\r ");
 
 // --------------------------------------------------------------------------
 /// @brief removes given characters from end of string
@@ -43,17 +38,7 @@ inline std::string ltrim(const std::string& str, const std::string& chars = "\t\
 ///
 /// @return returns trimmed string
 // --------------------------------------------------------------------------
-inline std::string& rtrim(std::string&& str, const std::string& chars = "\t\n\v\f\r ") {
-  str.erase(str.find_last_not_of(chars) + 1);
-  return str;
-}
-
-inline std::string rtrim(const std::string& str, const std::string& chars = "\t\n\v\f\r ") {
-  std::string ret{str};
-
-  ret.erase(str.find_last_not_of(chars) + 1);
-  return ret;
-}
+std::string rtrim(const std::string& str, const std::string& chars = "\t\n\v\f\r ");
 
 // --------------------------------------------------------------------------
 /// @brief removes given chars from beginning and end of string
@@ -63,13 +48,16 @@ inline std::string rtrim(const std::string& str, const std::string& chars = "\t\
 ///
 /// @return returns trimmed string
 // --------------------------------------------------------------------------
-inline std::string& trim(std::string&& str, const std::string& chars = "\t\n\v\f\r ") {
-  return ltrim(rtrim(str, chars), chars);
-}
+std::string trim(const std::string& str, const std::string& chars = "\t\n\v\f\r ");
 
-inline std::string trim(const std::string& str, const std::string& chars = "\t\n\v\f\r ") {
-  return ltrim(rtrim(str, chars), chars);
-}
+// --------------------------------------------------------------------------
+/// @brief the byte range [first, second) that trim() (left and right),
+///        ltrim() (left only) or rtrim() (right only) would keep
+///
+/// For callers that can use the original bytes when nothing is trimmed.
+// --------------------------------------------------------------------------
+std::pair<size_t, size_t> u8_trim_range(std::string_view str, std::string_view chars, bool left,
+                                        bool right);
 
 // --------------------------------------------------------------------------
 /// @brief checks beginning of string1 for presens of string2
@@ -110,6 +98,12 @@ inline void ReplaceStringInPlace(std::string& subject, const std::string& search
 class EGCSmartIterator : public EGCIterator {
  public:
   EGCSmartIterator(const char* src, int32_t slen) : EGCIterator(src, slen) {}
+  void reset(const char* src, int32_t slen) override {
+    EGCIterator::reset(src, slen);
+    current_idx_ = 0;
+    count_ = -1;
+    ascii_pos_ = 0;
+  }
   size_t count() {
     if (count_ == -1) {
       // ASCII: one cluster per byte, so the count is the byte length. This is
@@ -133,7 +127,15 @@ class EGCSmartIterator : public EGCIterator {
     }
     return count_;
   }
-  int32_t index_to_offset(int32_t index) {
+  // `index` is 64-bit so a caller can pass an LPC int straight through: an
+  // index past 32 bits must be out of range, not wrap back inside the string.
+  int32_t index_to_offset(int64_t index64) {
+    // A string has at most len() clusters, so any |index| > len() + 1 is DONE
+    // for both walks below; clamping to that keeps every result unchanged
+    // while making the narrowing to int32_t exact.
+    int64_t const limit = static_cast<int64_t>(len()) + 1;
+    if (index64 > limit || index64 < -limit) return icu::BreakIterator::DONE;
+    auto const index = static_cast<int32_t>(index64);
     // ASCII: EGC index == byte offset. Boundaries are 0..len, a negative index
     // counts back from the end, and anything outside that range is DONE --
     // matching what the ICU walk below returns for the same input.
@@ -174,7 +176,7 @@ class EGCSmartIterator : public EGCIterator {
     }
     return pos;
   }
-  int32_t post_index_to_offset(int32_t index) {
+  int32_t post_index_to_offset(int64_t index) {
     auto pos = index_to_offset(index);
     if (pos < 0) return pos;
     if (is_ascii()) {
@@ -247,7 +249,7 @@ bool u8_string_is_ascii_cached(const char* str, int32_t len, bool counted);
 bool u8_validate(char**);
 bool u8_validate(const char*);
 bool u8_validate(const uint8_t*, size_t);
-UChar32 u8_egc_index_as_single_codepoint(const char*, int32_t, int32_t);
+UChar32 u8_egc_index_as_single_codepoint(const char*, int32_t, int64_t);
 void u8_copy_and_replace_codepoint_at(EGCSmartIterator& iter, char* dst, int32_t index, UChar32 c);
 int32_t u8_offset_to_egc_index(EGCIterator& iter, int32_t offset);
 int32_t u8_strncpy(uint8_t*, const uint8_t*, const int32_t);

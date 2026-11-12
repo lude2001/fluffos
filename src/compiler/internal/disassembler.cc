@@ -585,6 +585,8 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         break;
       }
       case F_GLOBAL_LVALUE:
+      case F_ASSIGN_GLOBAL:
+      case F_VOID_ASSIGN_GLOBAL:
       case F_GLOBAL: {
         short iarg;
         LOAD2(iarg, pc);
@@ -599,6 +601,44 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
         sprintf(buff, "LV%d", EXTRACT_UCHAR(pc));
         pc++;
         break;
+      case F_LOCAL_OP:
+      case F_INDEX_LOCAL_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        snprintf(buff, sizeof(buff), "%s LV%d", query_instr_name(op), EXTRACT_UCHAR(pc));
+        pc++;
+        break;
+      }
+      case F_INDEX_OP:
+        snprintf(buff, sizeof(buff), "%s", query_instr_name(EXTRACT_UCHAR(pc++)));
+        break;
+      case F_MEMBER_OP:
+      case F_MEMBER_INDEX_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        snprintf(buff, sizeof(buff), "%s member %d", query_instr_name(op), EXTRACT_UCHAR(pc));
+        pc++;
+        break;
+      }
+      case F_MAP_MEMBER_OP:
+      case F_MAP_MEMBER_INDEX_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        COPY_SHORT(&sarg, pc);
+        pc += 2;
+        snprintf(buff, sizeof(buff), "%s key %d", query_instr_name(op), sarg);
+        break;
+      }
+      case F_GLOBAL_OP:
+      case F_INDEX_GLOBAL_OP: {
+        int const op = EXTRACT_UCHAR(pc++);
+        short iarg;
+        LOAD2(iarg, pc);
+        if (iarg < NUM_VARS) {
+          snprintf(buff, sizeof(buff), "%s %s(%d)", query_instr_name(op), variable_name(prog, iarg),
+                   iarg);
+        } else {
+          snprintf(buff, sizeof(buff), "%s <out of range %d >", query_instr_name(op), iarg);
+        }
+        break;
+      }
       case F_WHILE_DEC:
         COPY_SHORT(&sarg, pc + 1);
         offset = (pc - code) - sarg;
@@ -610,6 +650,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
       case F_LOCAL:
       case F_LOCAL_LVALUE:
       case F_VOID_ASSIGN_LOCAL:
+      case F_ASSIGN_LOCAL:
       case F_REF:
       case F_REF_LVALUE:
         sprintf(buff, "LV%d", EXTRACT_UCHAR(pc));
@@ -927,7 +968,7 @@ static void disassemble(DisSink& sink, char* code, int start, int end, program_t
 #define INCLUDE_DEPTH 10
 
 static void dump_line_numbers(FILE* f, program_t* prog) {
-  unsigned short* fi;
+  lpc_file_info_t* fi;
   unsigned char* li_start;
   unsigned char* li_end;
   unsigned char* li;
@@ -941,13 +982,15 @@ static void dump_line_numbers(FILE* f, program_t* prog) {
   }
 
   fi = prog->file_info;
+  /* fi[0] is the allocation size in bytes; fi[1] is the offset in
+   * lpc_file_info_t units to the line-number bytes. */
   li_end = reinterpret_cast<unsigned char*>((reinterpret_cast<char*>(fi)) + fi[0]);
   li_start = reinterpret_cast<unsigned char*>(fi + fi[1]);
 
   fi += 2;
   fprintf(f, "\nabsolute line -> (file, line) table:\n");
-  while (fi < reinterpret_cast<unsigned short*>(li_start)) {
-    fprintf(f, "%i lines from %i [%s]\n", fi[0], fi[1], prog->strings[fi[1] - 1]);
+  while (fi < reinterpret_cast<lpc_file_info_t*>(li_start)) {
+    fprintf(f, "%d lines from %d [%s]\n", fi[0], fi[1], prog->strings[fi[1] - 1]);
     fi += 2;
   }
 
@@ -1021,12 +1064,13 @@ static nlohmann::json prog_details_json(program_t* prog, int flags) {
 
   if ((flags & 2) && prog->line_info != nullptr && prog->file_info != nullptr) {
     // Mirrors dump_line_numbers()'s walk.
-    unsigned short* fi = prog->file_info;
+    lpc_file_info_t* fi = prog->file_info;
+    // Same bounds as dump_line_numbers(): fi[0] bytes, fi[1] words.
     auto* li_end = reinterpret_cast<unsigned char*>((reinterpret_cast<char*>(fi)) + fi[0]);
     auto* li_start = reinterpret_cast<unsigned char*>(fi + fi[1]);
 
     p["line_files"] = nlohmann::json::array();
-    for (unsigned short* q = fi + 2; q < reinterpret_cast<unsigned short*>(li_start); q += 2) {
+    for (lpc_file_info_t* q = fi + 2; q < reinterpret_cast<lpc_file_info_t*>(li_start); q += 2) {
       p["line_files"].push_back({{"lines", q[0]}, {"file", prog->strings[q[1] - 1]}});
     }
 

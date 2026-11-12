@@ -25,7 +25,9 @@
 #include "interactive.h"  // for interactive_t, FIXME
 #include "vm/internal/apply.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "vm/internal/base/debug.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/master.h"
 #include "vm/internal/otable.h"
 #include "vm/internal/simul_efun.h"
@@ -49,7 +51,10 @@ void db_cleanup(void);  // FIXME
 #ifdef PACKAGE_JSBRIDGE
 #include "packages/jsbridge/jsbridge.h"
 #endif
-#ifdef PACKAGE_SOCKETS
+#ifdef PACKAGE_EXTERNAL
+#include "packages/external/external.h"
+#endif
+#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
 #include "packages/sockets/socket_efuns.h"
 #endif
 #ifdef PACKAGE_UIDS
@@ -101,11 +106,18 @@ void shutdownMudOS(int exit_code) {
   // the entries this frees, and are discarded unrun there.
   jsbridge_cleanup();
 #endif
+#ifdef PACKAGE_EXTERNAL
+  /* Settle leftover external_start() promises before promise_cleanup()
+   * latches the queue (and before lpc_socks_closeall() force-closes the
+   * child sockets). Same ordering as jsbridge / call_out. */
+  external_cleanup();
+#endif
   // Freeing a leftover call_out settle-rejects its promise, which ENQUEUES
   // a reaction -- so this must run before promise_cleanup() drains the
   // queue, or those reactions (and any parked coroutine they own) leak
   // into the dead queue at exit.
   clear_call_outs();
+  hooks_clear(); /* no detach callbacks at shutdown */
   // Same ordering constraint as jsbridge above: drop queued promise
   // deliveries before their drain event is discarded by
   // clear_tick_events(). promise_cleanup() also latches the queue shut, so
@@ -144,6 +156,23 @@ static int num_objects_this_thread = 0;
 #ifndef NO_ENVIRONMENT
 static object_t* restrict_destruct;
 #endif
+
+object_t* hook_get_restrict_destruct() {
+#ifdef NO_ENVIRONMENT
+  return nullptr;
+#else
+  return restrict_destruct;
+#endif
+}
+void hook_set_restrict_destruct(object_t* ob) {
+#ifndef NO_ENVIRONMENT
+  restrict_destruct = ob;
+#else
+  (void)ob;
+#endif
+}
+int hook_get_num_objects_this_thread() { return num_objects_this_thread; }
+void hook_set_num_objects_this_thread(int n) { num_objects_this_thread = n; }
 
 object_t *obj_list, *obj_list_destruct;
 #ifdef DEBUG
@@ -473,10 +502,11 @@ object_t* load_object(const char* lname, int callcreate) {
     error("Inherit chain too deep: > %d when trying to load '%s'.\n", inherit_chain_size, lname);
   }
 
-  const char* pname = check_valid_path(lname, master_ob, "load_object", 0);
-  if (!pname) {
+  vm::Value pnamev = check_valid_path(lname, master_ob, "load_object", 0);
+  if (!pnamev.is(T_STRING)) {
     error("Read access denied.\n");
   }
+  const char* pname = pnamev->u.string;
 #ifdef PACKAGE_UIDS
   if (current_object && current_object->euid == nullptr) {
     error("Can't load objects when no effective user.\n");
@@ -657,8 +687,8 @@ object_t* load_object(const char* lname, int callcreate) {
   save_command_giver(command_giver);
   push_object(ob);
   mret = apply_master_ob(APPLY_VALID_OBJECT, 1);
-  if (mret && !MASTER_APPROVED(mret, "valid_object")) {
-    destruct_object(ob);
+  if (mret && !master_approved(mret, "valid_object")) {
+    destruct_object(ob, "refused");
     error("master object: %s() denied permission to load '/%s'.\n",
           applies_table[APPLY_VALID_OBJECT], name);
   }
@@ -780,8 +810,8 @@ object_t* load_object_from_source(const std::string& source, const char* virtual
   save_command_giver(command_giver);
   push_object(ob);
   svalue_t* mret = apply_master_ob(APPLY_VALID_OBJECT, 1);
-  if (mret && !MASTER_APPROVED(mret, "valid_object")) {
-    destruct_object(ob);
+  if (mret && !master_approved(mret, "valid_object")) {
+    destruct_object(ob, "refused");
     restore_command_giver();
     error("master object: %s() denied permission to load in-memory object '/%s'.\n",
           applies_table[APPLY_VALID_OBJECT], virtual_name);
@@ -859,6 +889,9 @@ int recompile_object(object_t* target) {
       error("recompile_object: '/%s' is currently executing.\n", target->obname);
     }
   }
+  if (hooks_suspended_frame_uses_prog(old_prog)) {
+    error("recompile_object: '/%s' is currently executing (suspended stack).\n", target->obname);
+  }
   for (object_t* ob = obj_list; ob; ob = ob->next_all) {
     if (ob->prog == old_prog && replace_program_pending(ob)) {
       error("recompile_object: '/%s' has a pending replace_program().\n", ob->obname);
@@ -873,11 +906,11 @@ int recompile_object(object_t* target) {
     obbase[sizeof obbase - 1] = 0;
   }
 
-  const char* pname = check_valid_path(obname.c_str(), target, "recompile_object", 0);
-  if (!pname) {
+  vm::Value pnamev = check_valid_path(obname.c_str(), target, "recompile_object", 0);
+  if (!pnamev.is(T_STRING)) {
     error("recompile_object: read access denied for '/%s'.\n", obname.c_str());
   }
-  std::string source_path(pname);
+  std::string source_path(pnamev->u.string);
 
   in_recompile_object = true;
   // error() throws, so the flag must reset on every path.
@@ -1013,6 +1046,10 @@ int recompile_object(object_t* target) {
     reference_prog(new_prog, "recompile_object");
     ob->prog = new_prog;
     ob->prog_generation++;
+    // Re-resolve this object's named local-function pointers against the new
+    // program now, before its __INIT (or anything else) can evaluate a
+    // reference and mint a second pointer for the same function.
+    refresh_named_funps(ob);
     ob->variables = allocate_object_variables(new_n);
     tot_alloc_object_size +=
         ((new_n ? new_n : 1) - (old_n ? old_n : 1)) * static_cast<int>(sizeof(svalue_t));
@@ -1197,10 +1234,9 @@ object_t* environment(svalue_t* arg) {
  */
 
 #ifdef F_PRESENT
-static object_t* object_present2(const char* /*str*/, object_t* /*ob*/);
+static object_t* object_present2(svalue_t* /*v*/, object_t* /*ob*/);
 
 object_t* object_present(svalue_t* v, object_t* ob) {
-  svalue_t* ret;
   object_t* ret_ob;
   int specific = 0;
 
@@ -1225,7 +1261,7 @@ object_t* object_present(svalue_t* v, object_t* ob) {
     }
     return nullptr;
   }
-  ret_ob = object_present2(v->u.string, ob->contains);
+  ret_ob = object_present2(v, ob->contains);
   if (ret_ob) {
     return ret_ob;
   }
@@ -1233,8 +1269,7 @@ object_t* object_present(svalue_t* v, object_t* ob) {
     return nullptr;
   }
   if (ob->super) {
-    push_svalue(v);
-    ret = apply(APPLY_ID, ob->super, 1, ORIGIN_DRIVER);
+    vm::CallResult ret = vm::Call(vm::Value::copy(v)).apply(APPLY_ID, ob->super, ORIGIN_DRIVER);
     /* The id() apply runs arbitrary LPC: it may destruct ob itself, which
        sets ob->super to nullptr (destruct_object), or destruct the
        environment. */
@@ -1244,7 +1279,7 @@ object_t* object_present(svalue_t* v, object_t* ob) {
     if (APPLY_SAYS_YES(ret)) {
       return ob->super;
     }
-    return object_present2(v->u.string, ob->super->contains);
+    return object_present2(v, ob->super->contains);
   }
   return nullptr;
 }
@@ -1252,9 +1287,8 @@ object_t* object_present(svalue_t* v, object_t* ob) {
 // id(str) returns true, return that object.
 // If string is in format of "xxx 1", then look for the <digits>-th
 // object that id("xx") returns true.
-static object_t* object_present2(const char* str, object_t* ob) {
-  svalue_t* ret;
-
+static object_t* object_present2(svalue_t* v, object_t* ob) {
+  const char* const str = v->u.string;
   const char* name = nullptr;
   int namelen = 0, count = 0;
 
@@ -1278,13 +1312,15 @@ static object_t* object_present2(const char* str, object_t* ob) {
     }
   }
 
-  for (; ob; ob = ob->next_inv) {
-    char* str_to_push = new_string(namelen, "object_present2");
-    memcpy(str_to_push, name, namelen);
-    str_to_push[namelen] = 0;
-    push_malloced_string(str_to_push);
+  /* The name every id() is asked about, shared by all the calls: the
+   * argument itself, or one copy of it without the trailing count. */
+  vm::Value const id_name = static_cast<size_t>(namelen) == SVALUE_STRLEN(v)
+                                ? vm::Value::copy(v)
+                                : vm::Value::str_copy(std::string_view(name, namelen));
 
-    ret = apply(APPLY_ID, ob, 1, ORIGIN_DRIVER);
+  for (; ob; ob = ob->next_inv) {
+    vm::CallResult ret =
+        vm::Call(vm::Value::copy(id_name.get())).apply(APPLY_ID, ob, ORIGIN_DRIVER);
     if (ob->flags & O_DESTRUCTED) {
       return nullptr;
     }
@@ -1312,7 +1348,7 @@ static void fix_object_names() {
  * Remove an object. It is first moved into the destruct list, and
  * not really destructed until later. (see destruct2()).
  */
-void destruct_object(object_t* ob) {
+void destruct_object(object_t* ob, const char* cause) {
   object_t** pp;
 // int removed;
 #ifndef NO_ENVIRONMENT
@@ -1323,6 +1359,9 @@ void destruct_object(object_t* ob) {
     error("Only this_object() can be destructed from move_or_destruct.\n");
   }
 #endif
+  if (!cause) {
+    cause = "efun";
+  }
 
   /*
    * Notify object that it is scheduled for destruction
@@ -1351,6 +1390,9 @@ void destruct_object(object_t* ob) {
     close_referencing_sockets(ob);
   }
 #endif
+#ifdef PACKAGE_EXTERNAL
+  external_owner_destructed(ob);
+#endif
 #ifdef PACKAGE_PARSER
   if (ob->pinfo) {
     parse_free(ob->pinfo);
@@ -1360,6 +1402,18 @@ void destruct_object(object_t* ob) {
 
   if (ob->flags & O_DESTRUCTED) {
     return;
+  }
+  /* object:destruct fires after the O_DESTRUCTED re-check and
+   * before the stack sweep. A handler that destructs `ob` is detected by
+   * the O_DESTRUCTED flag afterwards. */
+  if (g_hook_mask & HOOK_MASK_OBJECT_DESTRUCT) {
+    hook_dispatch_object_destruct(ob, cause);
+    if (ob->flags & O_DESTRUCTED) {
+      return;
+    }
+  }
+  if (g_hook_mask) {
+    hooks_owner_destructed(ob);
   }
   remove_object_from_stack(ob);
 /*
@@ -1388,7 +1442,7 @@ void destruct_object(object_t* ob) {
         ob2->shadowed = nullptr;
       }
       otmp->shadowing = nullptr;
-      destruct_object(otmp);
+      destruct_object(otmp, "shadowed");
     }
     return;
   }
@@ -1430,7 +1484,7 @@ void destruct_object(object_t* ob) {
       return;
     }
     if (otmp == ob->contains) {
-      destruct_object(otmp);
+      destruct_object(otmp, "environment");
     }
   }
 #endif

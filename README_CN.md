@@ -14,9 +14,9 @@
 | 本维护版 | [`lude2001/fluffos`](https://github.com/lude2001/fluffos) |
 | 官方文档 | [fluffos.info](https://www.fluffos.info/) |
 
-当前代码已经以官方稳定版 `v2026.0901.0` 重新建立基线。我们只读审查官方版本并按需要主动合入，不会持续镜像官方 `master`。
+当前代码的官方源码基线为稳定版 `v2026.1101.0`。我们只读审查官方版本并按需要主动合入，不会持续镜像官方 `master`。
 
-[官方版本合并跟踪表](docs/superpowers/upstream-merge-tracker.md)记录精确的官方快照、本地保留能力、验证证据和有意不合入的内容；[迁移计划](docs/superpowers/plans/2026-09-15-official-stable-rebase-migration.md)记录本次重建基线及回退边界。
+[官方版本合并跟踪表](docs/superpowers/upstream-merge-tracker.md)记录精确的官方快照和本地保留能力；[十一月迁移报告](docs/superpowers/reports/2026-11-12-v2026.1101.0-local-migration.md)记录本地验证与覆盖边界；[初次迁移计划](docs/superpowers/plans/2026-09-15-official-stable-rebase-migration.md)保留历史重建和回退依据。
 
 ## 本维护版保留的能力
 

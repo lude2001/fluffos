@@ -2,6 +2,7 @@
 #define FLUFFOS_SRC_BASE_INTERNAL_STRUTILS_CC_EGCSTRINGVIEW_H_
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <cctype>
 #include <locale>
@@ -110,6 +111,10 @@ class EGCIterator {
   // Auto-vectorizes to a few bytes per cycle, against ICU's ~50 instructions
   // per cluster.
   static bool all_ascii(const char* src, int32_t slen) {
+    // slen < 0 is not a counted length (ICU uses -1 for NUL-terminated).
+    // The empty loop would otherwise return true, and callers that then
+    // did `size_t n = slen` built a ~2^32/2^64-byte view — SIGSEGV.
+    if (slen < 0) return false;
     unsigned char acc = 0;
     unsigned char cr = 0;
     for (int32_t i = 0; i < slen; i++) {
@@ -152,6 +157,7 @@ class EGCIterator {
 
  public:
   [[nodiscard]] bool ok() const { return ok_; }
+  // Whether the ASCII fast path is active. A subrange kept on ICU may be ASCII.
   [[nodiscard]] bool is_ascii() const { return ascii_; }
   // The raw predicate, WITHOUT constructing an iterator. Constructing one
   // acquires an ICU break iterator from the pool, which builds 32 of them on
@@ -160,16 +166,57 @@ class EGCIterator {
   static bool scan_is_ascii(const char* src, int32_t slen) { return all_ascii(src, slen); }
   [[nodiscard]] const char* data() const { return src_; }
   [[nodiscard]] int32_t len() const { return len_; }
-  void reset(const char* src, int32_t slen) {
+  // Virtual so EGCSmartIterator can drop its cached count / cursor. The
+  // EGCIterator constructor calls this by name (C++ does not dispatch to
+  // the derived override during base construction); that is intentional.
+  virtual void reset(const char* src, int32_t slen) {
+    // explode() (and similar token walks) call reset() once per delimiter
+    // with a suffix/prefix of the same buffer. all_ascii() is a full scan,
+    // so doing it on every remaining slice is O(n²) in token count — that
+    // is issue #1366: explode of 50k ASCII tokens went from ~8 ms to ~237 ms
+    // after reset() started scanning. A subrange of a known-ASCII string is
+    // still ASCII (the CR / high-bit exclusion is closed under substring).
+    // Otherwise retain the ICU path: rescanning each remaining UTF-8 suffix
+    // is quadratic too. ICU also handles any suffix that has become ASCII.
+    // icu_ready_ is always dropped: a BreakIterator setText()'d on the old
+    // range must not be reused on the new one.
+    const bool prev_ok = ok_;
+    const bool prev_ascii = ascii_;
+    const char* const prev_src = src_;
+    const int32_t prev_len = len_;
+
     ok_ = false;
     icu_ready_ = false;
+    ascii_ = false;
     src_ = src;
     len_ = slen;
 
-    ascii_ = all_ascii(src, slen);
-    if (ascii_) {
+    // Only -1 means NUL-terminated (ICU convention). Other negatives are
+    // not a length: explode used to pass them after a strstr match that
+    // started inside the counted range and ran past it.
+    if (slen < -1) {
+      return;
+    }
+
+    // Subrange test is overflow-safe on 32-bit (wasm32): check slen against
+    // prev_len first so (prev_len - slen) cannot wrap, then compare the
+    // pointer offset as uintptr_t rather than subtracting pointers from
+    // possibly distinct objects.
+    if (prev_ok && slen >= 0 && slen <= prev_len) {
+      const auto src_u = reinterpret_cast<uintptr_t>(src);
+      const auto prev_u = reinterpret_cast<uintptr_t>(prev_src);
+      if (src_u >= prev_u &&
+          src_u - prev_u <= static_cast<uintptr_t>(prev_len) - static_cast<uintptr_t>(slen)) {
+        ascii_ = prev_ascii;
+        ok_ = ascii_ || setup_icu();
+        return;
+      }
+    }
+
+    if (slen >= 0 && all_ascii(src, slen)) {
       // Pure ASCII is always well-formed UTF-8; defer ICU until something
       // actually asks for the underlying break iterator.
+      ascii_ = true;
       ok_ = true;
       return;
     }

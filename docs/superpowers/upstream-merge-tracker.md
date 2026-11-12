@@ -6,10 +6,10 @@
 
 - 官方上游：[`fluffos/fluffos`](https://github.com/fluffos/fluffos)
 - 本维护版：[`lude2001/fluffos`](https://github.com/lude2001/fluffos)
-- 官方稳定版本：`v2026.0901.0`
-- 官方基线提交：`7af5c3fffe2505c7cb764951bed863b16eee471b`
-- 官方提交时间：`2026-08-31T21:17:12-07:00`
-- 本次审查及重建日期：`2026-09-15`
+- 官方稳定版本：`v2026.1101.0`（本地迁移分支）
+- 官方基线提交：`38a718f47153915f85b44cac57e81153b4892125`
+- 官方提交时间：`2026-10-27T09:54:09-07:00`；正式发布于 `2026-11-01`
+- 初次重建日期：`2026-09-15`；本次升级日期：`2026-11-12`
 - 迁移前版本：`98cc9b42b6f7f1630189b4b968ed708ff41f2203`
 - 迁移前归档标签：`legacy/pre-official-rebase-2026-09-15`
 - 独有功能抽离归档标签：`legacy/extension-extraction-2026-09-15`，指向 `a3cbf2bf5815d4fa269712fb4e9c37a2773d4b56`
@@ -67,13 +67,15 @@
 
 ## 关键验证结果
 
-### 官方原始基线
+十一月升级的实际测试与限制见[本地迁移报告](reports/2026-11-12-v2026.1101.0-local-migration.md)。以下保留初次迁移的历史证据，不代表当前升级重跑了全部角色流程。
+
+### 官方原始基线（2026-09，历史）
 
 - Windows/MSYS2 MinGW64 RelWithDebInfo 配置、构建和安装成功。
 - 340 个非 testsuite CTest 用例全部通过。
 - 隔离端口 testsuite 通过 711 个 LPC 文件、10,655 项检查，并输出 `Checks succeeded.`。
 
-### 本地能力叠加后
+### 本地能力叠加后（2026-09，历史）
 
 - Windows `build.cmd` 完成，`build/dist`、安装映像和双语安装器生成成功。
 - 366 个非 testsuite CTest 用例全部通过。
@@ -118,6 +120,14 @@
 - [迁移计划](plans/2026-09-15-official-stable-rebase-migration.md)。
 
 ## 后续更新规则
+
+### 2026-11-12：本地合入 v2026.1101.0
+
+- 分支 `codex/merge-v2026.1101.0` 从自用 `b51f5ff7` 合并固定官方 tag；`master` 保持原提交，没有推送、生产部署或服务器操作。
+- JSON、HTTP efun 已适配 typed bindings，编译服务适配 `vm::CallResult` 并保留输出采集钩子；Windows launcher、安装器、MariaDB 本地兼容环境变量及四个轻量工作流保留。工作流仅调整 PCRE2、libffi 等依赖，官方重型工作流继续省略。
+- 官方对照通过 494 项 CTest、770 个 LPC 文件；候选 Release 通过 518 项 CTest、774 个 LPC 文件；Debug 通过 521 项 CTest、774 个 LPC 文件及引用计数检查。另通过本地网络/TLS、Windows 交付、真实编译服务、占用文件保存失败返回及双向存档验证。
+- 当前江湖 mudlib 源码副本在禁止全部 socket/数据库/FFI 与外部命令的隔离条件下冷启动，38 个现存 preload 加载成功，无加载失败；原清单另有两个文件不存在，保留未改。没有角色登录、真实数据库或全玩法验收。
+- Linux 静态构建未完成：本机 WSL 缺少工具链，Ubuntu 软件源连接失败；macOS/GitHub CI 未执行。完整范围、证据及复跑入口见[迁移报告](reports/2026-11-12-v2026.1101.0-local-migration.md)。
 
 采用新的官方稳定版本时：
 

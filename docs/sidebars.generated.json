@@ -775,9 +775,63 @@
         "items": [
           {
             "type": "doc",
+            "id": "efun/external/external_close",
+            "key": "efun/external/external_close",
+            "label": "external_close"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_close_stdin",
+            "key": "efun/external/external_close_stdin",
+            "label": "external_close_stdin"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_create",
+            "key": "efun/external/external_create",
+            "label": "external_create"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_exit_code",
+            "key": "efun/external/external_exit_code",
+            "label": "external_exit_code"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_kill",
+            "key": "efun/external/external_kill",
+            "label": "external_kill"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_run",
+            "key": "efun/external/external_run",
+            "label": "external_run"
+          },
+          {
+            "type": "doc",
             "id": "efun/external/external_start",
             "key": "efun/external/external_start",
             "label": "external_start"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_stderr",
+            "key": "efun/external/external_stderr",
+            "label": "external_stderr"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_stdout",
+            "key": "efun/external/external_stdout",
+            "label": "external_stdout"
+          },
+          {
+            "type": "doc",
+            "id": "efun/external/external_write",
+            "key": "efun/external/external_write",
+            "label": "external_write"
           }
         ]
       },
@@ -1317,6 +1371,49 @@
             "id": "efun/general/undefinedp",
             "key": "efun/general/undefinedp",
             "label": "undefinedp"
+          }
+        ]
+      },
+      {
+        "type": "category",
+        "key": "efun/hooks",
+        "label": "Hooks",
+        "link": {
+          "type": "generated-index",
+          "title": "Hooks",
+          "slug": "/efun/hooks/",
+          "description": "Join-point attachments: intercept call_other misses and object lifecycle events."
+        },
+        "items": [
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_attach",
+            "key": "efun/hooks/hook_attach",
+            "label": "hook_attach"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_detach",
+            "key": "efun/hooks/hook_detach",
+            "label": "hook_detach"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_list",
+            "key": "efun/hooks/hook_list",
+            "label": "hook_list"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_proceed",
+            "key": "efun/hooks/hook_proceed",
+            "label": "hook_proceed"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_query",
+            "key": "efun/hooks/hook_query",
+            "label": "hook_query"
           }
         ]
       },
@@ -2385,9 +2482,27 @@
           },
           {
             "type": "doc",
+            "id": "efun/pcre/pcre_config",
+            "key": "efun/pcre/pcre_config",
+            "label": "pcre_config"
+          },
+          {
+            "type": "doc",
+            "id": "efun/pcre/pcre_convert",
+            "key": "efun/pcre/pcre_convert",
+            "label": "pcre_convert"
+          },
+          {
+            "type": "doc",
             "id": "efun/pcre/pcre_extract",
             "key": "efun/pcre/pcre_extract",
             "label": "pcre_extract"
+          },
+          {
+            "type": "doc",
+            "id": "efun/pcre/pcre_info",
+            "key": "efun/pcre/pcre_info",
+            "label": "pcre_info"
           },
           {
             "type": "doc",
@@ -2446,6 +2561,30 @@
           },
           {
             "type": "doc",
+            "id": "efun/promises/promise_all",
+            "key": "efun/promises/promise_all",
+            "label": "promise_all"
+          },
+          {
+            "type": "doc",
+            "id": "efun/promises/promise_all_settled",
+            "key": "efun/promises/promise_all_settled",
+            "label": "promise_all_settled"
+          },
+          {
+            "type": "doc",
+            "id": "efun/promises/promise_any",
+            "key": "efun/promises/promise_any",
+            "label": "promise_any"
+          },
+          {
+            "type": "doc",
+            "id": "efun/promises/promise_cancel",
+            "key": "efun/promises/promise_cancel",
+            "label": "promise_cancel"
+          },
+          {
+            "type": "doc",
             "id": "efun/promises/promise_catch",
             "key": "efun/promises/promise_catch",
             "label": "promise_catch"
@@ -2455,6 +2594,12 @@
             "id": "efun/promises/promise_create",
             "key": "efun/promises/promise_create",
             "label": "promise_create"
+          },
+          {
+            "type": "doc",
+            "id": "efun/promises/promise_race",
+            "key": "efun/promises/promise_race",
+            "label": "promise_race"
           },
           {
             "type": "doc",
@@ -2830,6 +2975,12 @@
             "id": "efun/system/function_profile",
             "key": "efun/system/function_profile",
             "label": "function_profile"
+          },
+          {
+            "type": "doc",
+            "id": "efun/system/include_list",
+            "key": "efun/system/include_list",
+            "label": "include_list"
           },
           {
             "type": "doc",
@@ -3241,6 +3392,12 @@
             "id": "apply/master/valid_hide",
             "key": "apply/master/valid_hide",
             "label": "valid_hide"
+          },
+          {
+            "type": "doc",
+            "id": "apply/master/valid_hook",
+            "key": "apply/master/valid_hook",
+            "label": "valid_hook"
           },
           {
             "type": "doc",
@@ -3722,15 +3879,21 @@
           },
           {
             "type": "doc",
-            "id": "concepts/general/tracing",
-            "key": "concepts/general/tracing",
-            "label": "Tracing"
+            "id": "concepts/general/async",
+            "key": "concepts/general/async",
+            "label": "Async and Promises"
           },
           {
             "type": "doc",
-            "id": "concepts/general/async",
-            "key": "concepts/general/async",
-            "label": "async"
+            "id": "concepts/general/hooks",
+            "key": "concepts/general/hooks",
+            "label": "Hooks"
+          },
+          {
+            "type": "doc",
+            "id": "concepts/general/tracing",
+            "key": "concepts/general/tracing",
+            "label": "Tracing"
           }
         ]
       }

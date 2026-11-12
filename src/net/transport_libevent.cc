@@ -38,9 +38,11 @@
 #include "net/telnet.h"
 #include "net/tls.h"
 #include "net/transport.h"
+#include "vm/internal/hooks.h"
 #include "net/websocket.h"
 #include "user.h"
 #include "vm/vm.h"
+#include "vm/internal/base/vm_stack.h"
 
 #include "ghc/filesystem.hpp"
 namespace fs = ghc::filesystem;
@@ -224,7 +226,35 @@ void on_user_write(bufferevent* /*bev*/, void* arg) {
   // nothing to do.
 }
 
-void on_user_events(bufferevent* /*bev*/, short events, void* arg) {
+static void fire_net_tls_hook(interactive_t* user, bufferevent* bev, const char* outcome) {
+  if (!(g_hook_mask & HOOK_MASK_NET_TLS) || !user || !user->ssl) {
+    return;
+  }
+  object_t* user_ob =
+      (user->ob && !(user->ob->flags & O_DESTRUCTED)) ? user->ob : nullptr;
+  const char* version = "";
+  const char* cipher = "";
+  SSL* ssl = user->ssl;
+  if (bev) {
+    SSL* from_bev = bufferevent_openssl_get_ssl(bev);
+    if (from_bev) {
+      ssl = from_bev;
+    }
+  }
+  if (ssl && strcmp(outcome, "ok") == 0) {
+    const char* v = SSL_get_version(ssl);
+    const char* c = SSL_get_cipher(ssl);
+    if (v) {
+      version = v;
+    }
+    if (c) {
+      cipher = c;
+    }
+  }
+  hook_dispatch_net_tls(user_ob, user->local_port, version, cipher, outcome);
+}
+
+void on_user_events(bufferevent* bev, short events, void* arg) {
   auto* user = reinterpret_cast<interactive_t*>(arg);
 
   if (user == nullptr) {
@@ -232,10 +262,30 @@ void on_user_events(bufferevent* /*bev*/, short events, void* arg) {
     return;
   }
 
+  // The net:tls hook is LPC and may remove the user.
+  InteractiveScope const scope;
+
+  if (events & BEV_EVENT_CONNECTED) {
+    /* TLS accept handshake completed (BUFFEREVENT_SSL_ACCEPTING). Plain
+     * accepted sockets typically do not raise CONNECTED. */
+    if (user->ssl) {
+      fire_net_tls_hook(user, bev, "ok");
+      if (user->iflags & CLOSING) {
+        return;
+      }
+    }
+  }
+
   if (events & (BEV_EVENT_ERROR | BEV_EVENT_EOF)) {
+    if ((events & BEV_EVENT_ERROR) && user->ssl) {
+      fire_net_tls_hook(user, bev, "error");
+      if (user->iflags & CLOSING) {
+        return;
+      }
+    }
     user->iflags |= NET_DEAD;
     remove_interactive(user->ob, 0);
-  } else {
+  } else if (!(events & BEV_EVENT_CONNECTED)) {
     debug(event, "on_user_events: ignored unknown events: %d\n", events);
   }
 }
@@ -260,11 +310,18 @@ void new_user_event_listener(event_base* base, interactive_t* user) {
  */
 void new_conn_handler(evconnlistener* listener, evutil_socket_t fd, struct sockaddr* addr,
                       int addrlen, void* arg) {
-  debug(connections, "New connection from %s.\n", sockaddr_to_string(addr, addrlen));
+  const char* peer = sockaddr_to_string(addr, addrlen);
+  debug(connections, "New connection from %s.\n", peer);
 
   // TODO: we don't really need to pass in port, we can figure out by
   // evconnlistener_get_fd and compare it
   auto* port = reinterpret_cast<port_def_t*>(arg);
+
+  if ((g_hook_mask & HOOK_MASK_NET_ACCEPT) && !hook_dispatch_net_accept(peer)) {
+    debug(connections, "new_conn_handler: refused by net:accept hook: %s\n", peer);
+    evutil_closesocket(fd);
+    return;
+  }
 
   {
     int one = 1;
@@ -423,6 +480,8 @@ void get_user_data(interactive_t* ip) {
 
   /* process the data that we've just read */
 
+  // process_input() may destruct the user mid-buffer (PORT_TYPE_ASCII).
+  InteractiveScope const scope;
   switch (ip->connection_type) {
     case PORT_TYPE_WEBSOCKET:
       // Impossible, we don't handle it here
@@ -474,7 +533,9 @@ void get_user_data(interactive_t* ip) {
         ip->text_start = (nl + 1) - ip->text;
 
         *nl = 0;
-        if (*(nl - 1) == '\r') {
+        // A '\n' as the very first byte of the buffer leaves nl == ip->text,
+        // so the CR check must not step in front of the buffer.
+        if (nl > ip->text && *(nl - 1) == '\r') {
           *--nl = 0;
         }
 
@@ -486,6 +547,9 @@ void get_user_data(interactive_t* ip) {
           push_malloced_string(str);
           set_eval(max_eval_cost);
           safe_apply(APPLY_PROCESS_INPUT, ip->ob, 1, ORIGIN_DRIVER);
+          if (ip->iflags & CLOSING) {
+            return;
+          }
         }
 
         if (ip->text_start == ip->text_end) {

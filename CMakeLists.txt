@@ -128,7 +128,30 @@ set_tests_properties(testsuite PROPERTIES
         PASS_REGULAR_EXPRESSION "Checks succeeded\\."
         FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]"
         TIMEOUT 600
-        LABELS "testsuite")
+        LABELS "testsuite"
+        RESOURCE_LOCK "fluffos_external_ports")
+
+# do_move()'s cross-filesystem rename() fallback (copy_file() + unlink(),
+# src/packages/core/file.cc) only runs on EXDEV, which a single-filesystem
+# CI checkout never produces -- so nothing above exercises it. Force it via
+# an LD_PRELOAD stub that always fails rename(2) with EXDEV, and run just
+# the one LPC test that checks the fallback actually moves (not just
+# copies) the file. POSIX-only: EXDEV/LD_PRELOAD have no Windows equivalent
+# and do_move()'s fallback is reached differently there.
+if (NOT WIN32)
+  add_library(force_exdev_rename MODULE testsuite/tools/force_exdev_rename.c)
+  set_target_properties(force_exdev_rename PROPERTIES PREFIX "" OUTPUT_NAME "force_exdev_rename")
+
+  add_test(NAME testsuite-rename-exdev-fallback
+          COMMAND $<TARGET_FILE:driver> etc/config.test -ftest:single/tests/efuns/rename_exdev.lpc
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(testsuite-rename-exdev-fallback PROPERTIES
+          ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:force_exdev_rename>"
+          PASS_REGULAR_EXPRESSION "Checks succeeded\\."
+          FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]"
+          TIMEOUT 120
+          LABELS "testsuite")
+endif()
 
 # lpcshell drives the REPL binary itself in script mode against the same
 # mudlib: the wrapping it is being tested for (deciding whether typed text
@@ -201,3 +224,36 @@ set_tests_properties(lpcshell-warning-at-exit PROPERTIES
         PASS_REGULAR_EXPRESSION "Unknown escape sequence"
         TIMEOUT 120
         LABELS "lpcshell")
+
+# Issue #1395: sys_reload_tls() on a websocket TLS port must present a
+# newly written on-disk cert to the next handshake. GTest and the LPC
+# suite cannot inspect the peer certificate; this Node+openssl client
+# is the gate. Label `websocket` so `ctest -LE testsuite` (CI unit tests)
+# still runs it. RESOURCE_LOCK shares the config.test ports with the LPC
+# suite. Skipped when node or openssl is missing (Windows CI).
+find_program(NODE_EXECUTABLE node)
+find_program(OPENSSL_EXECUTABLE openssl)
+
+# End-to-end checks that need a LIVE event loop (the LPC suite runs inside
+# master::flag(), where no network event or async completion is serviced):
+# UTF-8 split across TCP reads (#1422) and nested async_read callbacks (#1421).
+# Label `e2e` so `ctest -LE testsuite` (CI unit tests) still runs it.
+if (NODE_EXECUTABLE)
+  add_test(NAME e2e-live
+          COMMAND "${NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/e2e-live.js"
+                  $<TARGET_FILE:driver> "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(e2e-live PROPERTIES
+          TIMEOUT 200
+          LABELS "e2e"
+          RESOURCE_LOCK "fluffos_external_ports")
+endif ()
+
+if (NODE_EXECUTABLE AND OPENSSL_EXECUTABLE)
+  add_test(NAME ws-tls-reload
+          COMMAND "${NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ws-tls-reload.js"
+                  $<TARGET_FILE:driver> "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(ws-tls-reload PROPERTIES
+          TIMEOUT 90
+          LABELS "websocket"
+          RESOURCE_LOCK "fluffos_external_ports")
+endif ()

@@ -1,2 +1,5 @@
 * text=auto
 *.sh text eol=lf
+# Keep pinned generator input hashes stable across Windows checkouts.
+src/compiler/internal/grammar.y text eol=lf
+src/compiler/internal/lexer.l text eol=lf

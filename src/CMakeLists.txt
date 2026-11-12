@@ -57,13 +57,13 @@ if (EMSCRIPTEN)
   set(PACKAGE_EXTERNAL OFF)  # posix_spawn + socketpair
   set(PACKAGE_FFI OFF)       # libffi/dlopen
   set(PACKAGE_SOCKETS OFF)   # BSD sockets
-  # pcre stays ON: build-deps.sh cross-builds a static libpcre into the
+  # pcre stays ON: build-deps.sh cross-builds a static libpcre2-8 into the
   # wasm-deps prefix, which CMAKE_FIND_ROOT_PATH below lets FindPCRE see.
   set(MARCH_NATIVE OFF)
   set(USE_JEMALLOC OFF)
   set(STATIC OFF)
 
-  # Cross-built static ICU + PCRE (see tools/wasm/build-deps.sh).
+  # Cross-built static ICU + PCRE2 (see tools/wasm/build-deps.sh).
   set(FLUFFOS_WASM_DEPS "/opt/wasm-deps" CACHE PATH
       "Prefix containing wasm-built static ICU/PCRE")
   list(APPEND CMAKE_FIND_ROOT_PATH "${FLUFFOS_WASM_DEPS}")
@@ -154,6 +154,8 @@ if (${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU" OR ${CMAKE_CXX_COMPILER_ID} STREQUAL
     "-Wextra"
     "-Wformat"
     "-Werror=format-security"
+    # An efun returning Value must return one on every path.
+    "-Werror=return-type"
     $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
     # Turn off some warnings from GCC.
     "-Wno-unknown-warning-option"
@@ -397,6 +399,7 @@ set(TOOL_SRC
 
 set(GENERATRED_SOURCE
   "${CMAKE_CURRENT_BINARY_DIR}/packages.fullspec"
+  "${CMAKE_CURRENT_BINARY_DIR}/packages_missing_efuns.autogen.h"
   "${CMAKE_CURRENT_BINARY_DIR}/applies_table.autogen.cc"
   "${CMAKE_CURRENT_BINARY_DIR}/applies_table.autogen.h"
   "${CMAKE_CURRENT_BINARY_DIR}/efuns.autogen.cc"
@@ -416,7 +419,7 @@ add_custom_command(
 
 find_program(BASH_EXECUTABLE bash REQUIRED)
 add_custom_command(
-  OUTPUT "packages.fullspec"
+  OUTPUT "packages.fullspec" "packages_missing_efuns.autogen.h"
   COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_packages_genfiles.sh" "${CMAKE_CURRENT_SOURCE_DIR}/../" "${CMAKE_CXX_COMPILER}" "-I${CMAKE_CURRENT_BINARY_DIR}" "-I${CMAKE_CURRENT_SOURCE_DIR}"
   # packages.autogen.h carries the enabled-package set: without this
   # dependency, toggling a package option left a stale efun table.
@@ -627,12 +630,14 @@ set(SRC
   "vm/internal/base/debug.cc"
   "vm/internal/base/function.cc"
   "vm/internal/base/interpret.cc"
+  "vm/internal/base/efun_args.cc"
   "vm/internal/base/mapping.cc"
   "vm/internal/base/object.cc"
   "vm/internal/base/program.cc"
   "vm/internal/base/promise.cc"
   "vm/internal/base/svalue.cc"
   "vm/internal/apply.cc"
+  "vm/internal/hooks.cc"
   "vm/internal/eval_limit.cc"
   "vm/internal/posix_timers.cc"
   "vm/internal/master.cc"
@@ -658,6 +663,7 @@ else ()
     "net/transport_libevent.cc"
     "net/tls.cc"
     "net/websocket.cc"
+    "net/ws_common.cc"
     "net/ws_ascii.cc"
     "net/ws_telnet.cc"
     "base/internal/crash_handler.cc"

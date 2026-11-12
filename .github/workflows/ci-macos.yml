@@ -28,8 +28,8 @@ jobs:
         env:
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
         run: |
-          brew install cmake pkg-config pcre libgcrypt openssl jemalloc icu4c \
-            mysql sqlite3 googletest
+          brew install cmake pkg-config pcre2 libgcrypt openssl jemalloc icu4c \
+            mysql sqlite3 googletest libffi
 
       - name: Configure
         env:

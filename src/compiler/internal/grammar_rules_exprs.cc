@@ -2,13 +2,36 @@
 
 #include "vm/vm.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "compiler/internal/compiler.h"
+#include "packages_missing_efuns.autogen.h"
 #include "compiler/internal/lexer.h"
 #include "base/internal/scratchpad.h"
 #include "compiler/internal/generate.h"
 #include "compiler/internal/grammar_rules.h"
 
 #include <fmt/format.h>
+
+/* An efun this driver was not built with, or nullptr.
+ *
+ * Packages are selected at compile time, so a driver built without one has no
+ * such efun at all and an ordinary "Undefined function hash" is all the
+ * compiler could say -- which gives no hint that `hash` IS an efun and merely
+ * was not compiled in (issue #1352: a user bisected driver versions over it).
+ * The generated table lists only efuns of packages this build does NOT have,
+ * so reaching here with a hit means exactly that and nothing else. */
+static const char* missing_efun_package(const char* name) {
+  for (const auto& entry : missing_efuns) {
+    if (entry.name == nullptr) {
+      break;  // sentinel
+    }
+    if (strcmp(entry.name, name) == 0) {
+      return entry.package;
+    }
+  }
+  return nullptr;
+}
+
 
 extern int context;
 extern int func_present;
@@ -40,7 +63,11 @@ parse_node_t* rule_expr_or_block_block(decl_t decl_val) {
   return node;
 }
 
-parse_node_t* rule_expr_or_block_expr(parse_node_t* expr) { return insert_pop_value(expr); }
+/* The body of catch(expr), acatch(expr) and time_expression(expr) runs for
+ * its errors / its cost, so error-capable operations are kept. */
+parse_node_t* rule_expr_or_block_expr(parse_node_t* expr) {
+  return insert_pop_value_keep_errors(expr);
+}
 
 void rule_catch(parse_node_t** result, parse_node_t* expr_or_block, LPC_INT saved_context) {
   CREATE_CATCH(*result, expr_or_block);
@@ -50,7 +77,7 @@ void rule_catch(parse_node_t** result, parse_node_t* expr_or_block, LPC_INT save
 
 LPC_INT rule_acatch_context_open() {
   LPC_INT saved = PACK_SAVED_CONTEXT(context, current_type);
-  context = (context & NO_SUSPEND_CONTEXT) | ACATCH_CONTEXT;
+  context = (context & NO_SUSPEND_CONTEXT) | ACATCH_CONTEXT | KEEP_ERRORS_CONTEXT;
   return saved;
 }
 
@@ -178,7 +205,7 @@ LPC_INT rule_efun_override(const ScratchString* identifier) {
     share_and_push_string(identifier->c_str());
     push_malloced_string(add_slash(main_file_name()));
     svalue_t* ret = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
-    if (!MASTER_APPROVED(ret, "valid_override")) {
+    if (!master_approved(ret, "valid_override")) {
       yyerror("Invalid simulated efunction override");
       res = -1;
     }
@@ -191,7 +218,7 @@ LPC_INT rule_efun_override_new() {
   push_constant_string("new");
   push_malloced_string(add_slash(main_file_name()));
   svalue_t* res = safe_apply_master_ob(APPLY_VALID_OVERRIDE, 3);
-  if (!MASTER_APPROVED(res, "valid_override")) {
+  if (!master_approved(res, "valid_override")) {
     yyerror("Invalid simulated efunction override");
     return -1;
   } else {
@@ -407,12 +434,35 @@ void rule_expr_assign(parse_node_t** result, parse_node_t* lval, int opcode, par
      * declared type to enforce here and falls through unchanged; the
      * runtime opcode (F_ADD_EQ/f_*_eq()) then promotes it to float on a
      * float RHS, since that's the only way such a slot can ever become a
-     * float at all. */
+     * float at all.
+     *
+     * TYPE_ANY / TYPE_UNKNOWN on a *call_other* (or evaluate()) is the
+     * #1365 gap: `ob->f()` is statically mixed even when f() is declared
+     * float, so the TYPE_REAL branch above never fires and the runtime
+     * then promotes a genuine int-declared lvalue. Mapping / array index
+     * and map-member lookups are the same hole (#1384): `m["x"]` and
+     * `a[0]` are TYPE_ANY even when the element happens to hold a float.
+     * Wrap those in to_int()/to_float(). Do NOT wrap a mixed *variable*:
+     * to_int("x") succeeds (returns 0) and would hide
+     * `str[0] += mixed_string`, which must still be a runtime type error.
+     * to_int() is a no-op on T_NUMBER, so an int-returning call_other is
+     * unchanged. */
+    const bool dyn_call =
+        rval->kind == NODE_EFUN && (rval->v.number == predefs[arrow_efun].token ||
+                                    rval->v.number == predefs[evaluate_efun].token);
+    const bool index_rhs =
+        (rval->kind == NODE_BINARY_OP &&
+         (rval->v.number == F_INDEX || rval->v.number == F_RINDEX)) ||
+        (rval->kind == NODE_UNARY_OP_1 &&
+         (rval->v.number == F_MAP_MEMBER || rval->v.number == F_MAP_MEMBER_OPTIONAL));
+    const bool unknown_rhs = (dyn_call || index_rhs) &&
+                             (rval->type == TYPE_ANY || rval->type == TYPE_UNKNOWN);
     if (opcode == F_ADD_EQ || opcode == F_SUB_EQ || opcode == F_MULT_EQ || opcode == F_DIV_EQ) {
-      if (lval->type == TYPE_REAL && rval->type == TYPE_NUMBER) {
+      if (lval->type == TYPE_REAL && (rval->type == TYPE_NUMBER || unknown_rhs)) {
         (*result)->l.expr = promote_to_float(rval);
         (*result)->type = TYPE_REAL;
-      } else if (lval->type == TYPE_NUMBER && rval->type == TYPE_REAL) {
+      } else if (lval->type == TYPE_NUMBER && (rval->type == TYPE_REAL || unknown_rhs)) {
+        warn_float_truncated_to_int(rval);
         (*result)->l.expr = promote_to_int(rval);
         (*result)->type = TYPE_NUMBER;
       } else if (opcode == F_ADD_EQ && lval->type == TYPE_BUFFER &&
@@ -1252,6 +1302,11 @@ void rule_function_call_defined_name(parse_node_t** result, ident_hash_elem_t* i
       if (*n == ':') n++;
       p = strput(buf, end, "Undefined function ");
       p = strput(p, end, n);
+      if (const char* pkg = missing_efun_package(n)) {
+        p = strput(p, end, " (an efun of ");
+        p = strput(p, end, pkg);
+        p = strput(p, end, ", which this driver was not built with)");
+      }
       yyerror("%s", buf);
     } else {
       if (current_function_context) current_function_context->bindable = FP_NOT_BINDABLE;
@@ -1266,6 +1321,7 @@ void rule_function_call_defined_name(parse_node_t** result, ident_hash_elem_t* i
   *result = check_refs(num_refs - saved_refs, opt_arg_list, *result);
   num_refs = saved_refs;
 }
+
 
 void rule_function_call_name(parse_node_t** result, const ScratchString* name,
                              parse_node_t* opt_arg_list, LPC_INT saved_context,
@@ -1290,7 +1346,12 @@ void rule_function_call_name(parse_node_t** result, const ScratchString* name,
       if (exact_types) {
         const char* n = name->c_str();
         if (*n == ':') n++;
-        yyerror("Undefined function %s", n);
+        if (const char* pkg = missing_efun_package(n)) {
+          yyerror("Undefined function %s (an efun of %s, which this driver was not built with)", n,
+                  pkg);
+        } else {
+          yyerror("Undefined function %s", n);
+        }
       } else {
         f = define_new_function(name->c_str(), 0, 0, DECL_PUBLIC | FUNC_UNDEFINED, TYPE_ANY);
       }

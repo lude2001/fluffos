@@ -35,8 +35,9 @@ struct mem_block_t {
 
 #define START_BLOCK_SIZE 4096
 
-/* NUMPAREAS ares are saved with the program code after compilation,
- * the rest are only temporary.
+/* NUMPAREAS areas are saved with the program code after compilation,
+ * the rest are only temporary. A_INCLUDES is outside NUMPAREAS but is
+ * copied into program_t::include_names for include_list().
  */
 #define A_PROGRAM 0 /* executable code */
 #define A_FUNCTIONS 1
@@ -150,6 +151,13 @@ extern const char* compiler_type_names[];
  * cross a catch boundary" and is cleared by a loop/switch, so an ordinary
  * `for (...) { break; }` written inside catch { } still compiles. */
 #define NO_SUSPEND_CONTEXT 0x800
+/* inside the body of a catch / time_expression / acatch, at any depth below
+ * it -- carried through loop, foreach and switch entry (which drop
+ * ACATCH_CONTEXT), cleared by function bodies and (: :) functionals, whose
+ * code runs later, outside the catch. pop_value() keeps operations that can
+ * raise an error while it is set, since raising one is what the catch is
+ * there to observe. */
+#define KEEP_ERRORS_CONTEXT 0x1000
 
 /* A block used in EXPRESSION position -- catch {}, time_expression
  * {} -- saves the parser state it is about to clobber on Bison's own value
@@ -185,6 +193,9 @@ struct function_context_t {
    * slot is the damage. */
   int entry_num_locals;
   struct function_context_t* parent;
+  /* the enclosing KEEP_ERRORS_CONTEXT bit: a (: :) body runs later, outside
+   * any catch it is written in, so the bit is cleared for its body */
+  int saved_keep_errors;
 };
 
 extern function_context_t* current_function_context;
@@ -662,6 +673,7 @@ parse_node_t* reorder_class_values(int, parse_node_t*);
 
 parse_node_t* promote_to_float(parse_node_t*);
 parse_node_t* promote_to_int(parse_node_t*);
+void warn_float_truncated_to_int(parse_node_t*);
 parse_node_t* promote_to_buffer(parse_node_t*);
 parse_node_t* add_type_check(parse_node_t*, int);
 parse_node_t* do_promotions(parse_node_t*, int);
