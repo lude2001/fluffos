@@ -18,9 +18,10 @@ This is **not** the official FluffOS repository.
 | This distribution | [`lude2001/fluffos`](https://github.com/lude2001/fluffos) |
 | Official documentation | [fluffos.info](https://www.fluffos.info/) |
 
-The upstream source baseline is the official `v2026.1101.0` stable
-release. Official releases are reviewed read-only and adopted deliberately;
-this repository does not continuously mirror upstream `master`.
+This development branch pins [official master at a8267f91](https://github.com/fluffos/fluffos/commit/a8267f9144e0181c948f8883b8981626cf7a2889)
+for the [LPC debugger](docs/concepts/general/debugger.md). The debugger stays
+disabled unless a debugger port is configured. Use an isolated development
+instance for debugging, as a breakpoint pauses the entire driver.
 
 See the [upstream merge tracker](docs/superpowers/upstream-merge-tracker.md) for
 the exact upstream snapshot, retained local capabilities, validation evidence,
@@ -62,7 +63,7 @@ The supported Windows entry point is:
 
 Run it from the repository root with MSYS2/MinGW64 installed. Supported runtime
 artifacts are staged only in `build/dist`, including `driver.exe`, `lpccp.exe`,
-`lpcprj.exe`, required DLLs, headers, standard LPC files, and launch scripts.
+`lpcprj.exe`, `lpcdbg.exe`, required DLLs, headers, standard LPC files, and launch scripts.
 
 `build.cmd` enables the local compile-service extension. In a custom CMake
 build it is disabled by default and can be enabled explicitly with:

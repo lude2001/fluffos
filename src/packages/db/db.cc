@@ -535,7 +535,6 @@ vm::Value f_db_status(vm::EfunArgs&) {
   int i;
   outbuffer_t out;
 
-  outbuf_zero(&out);
 
   // Reads every live connection's db->c (via type->status) while the async
   // worker may be mid-execute on one of them. Lock the same way
@@ -616,8 +615,10 @@ int create_db_conn() {
 
   for (i = 0; i < db_conn_alloc; i++) {
     if (db_conn_list[i].flags & DB_FLAG_EMPTY) {
+      static uint32_t next_generation = 0;
       db_conn_list[i].flags = 0;
       db_conn_list[i].type = &no_db;
+      db_conn_list[i].generation = ++next_generation;
       db_conn_used++;
       return i + 1;
     }

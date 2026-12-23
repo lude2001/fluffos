@@ -23,6 +23,10 @@
 #endif
 #endif
 #include <unistd.h>
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#endif
 #ifdef HAVE_JEMALLOC
 #define JEMALLOC_MANGLE
 #include <jemalloc/jemalloc.h>  // for mallctl
@@ -41,6 +45,7 @@
 #include "extensions/compile_service/compile_service.h"
 #include "extensions/compile_service/compile_service_protocol.h"
 #endif
+#include "debugger/debug_hook.h"  // for lpc_debugger_init()
 
 // from lexer_utils.cc
 extern void print_all_predefines();
@@ -178,17 +183,11 @@ void attempt_shutdown(int sig) {
 }
 
 void init_locale() {
-  setlocale(LC_ALL, "");
-  // Verify locale is UTF8, complain otherwise
-  std::string current_locale = setlocale(LC_ALL, nullptr);
-  std::transform(current_locale.begin(), current_locale.end(), current_locale.begin(),
-                 [](unsigned char c) { return std::tolower(c); });
-#ifndef _WIN32
-  if (current_locale.find(".utf-8") == std::string::npos) {
-    debug_message("Your locale '%s' is not UTF8 compliant, you will likely run into issues.\n",
-                  current_locale.c_str());
-  }
-#endif
+  // Preserve the runtime's historical C-locale behavior explicitly at startup,
+  // rather than as a side effect of compiling the first LPC file. Numeric and
+  // time efuns and byte-wise case conversion must not depend on the environment.
+  // LPC's UTF-8 handling is independent of the C library locale.
+  setlocale(LC_ALL, "C");
 }
 
 void init_tz() {
@@ -297,6 +296,18 @@ int driver_main(int argc, char** argv) {
     }
   }
 
+#ifdef __linux__
+  // Block SIGVTALRM before spawning background threads (e.g., jemalloc) so
+  // they inherit the mask if the eval timer falls back to SIGEV_SIGNAL.
+  // init_posix_timers() unblocks it on the main thread.
+  {
+    sigset_t vtalrm_mask;
+    sigemptyset(&vtalrm_mask);
+    sigaddset(&vtalrm_mask, SIGVTALRM);
+    pthread_sigmask(SIG_BLOCK, &vtalrm_mask, nullptr);
+  }
+#endif
+
 #ifdef HAVE_JEMALLOC
   {
     bool var = true;
@@ -338,7 +349,12 @@ int driver_main(int argc, char** argv) {
     }
   }
 
-  DEFER { Tracer::collect(); };
+  DEFER {
+    try {
+      Tracer::collect();
+    } catch (...) {
+    }
+  };
 
   if (!trace_log.empty()) {
     debug_message("Saving tracing log to: %s\n", trace_log.c_str());
@@ -442,6 +458,9 @@ int driver_main(int argc, char** argv) {
 #endif
     exit(1);
   }
+
+  // Source-level debugger endpoint (no-op unless "debugger port" is set).
+  lpc_debugger_init();
 
   debug_message("Initializations complete.\n\n");
   setup_signal_handlers();

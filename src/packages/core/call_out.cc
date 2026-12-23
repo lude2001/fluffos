@@ -56,10 +56,12 @@ static void settle_call_out_promise(pending_call_t* cop, svalue_t* value, int re
   }
   promise_t* p = cop->promise;
   cop->promise = nullptr;
-  if (p->state == PROMISE_PENDING) {
+  /* An outside claim: refused if the mudlib already resolved p (with a
+   * promise it is now adopting, say) -- see promise_fate_committed(). */
+  if (!promise_fate_committed(p)) {
     if (value) {
       if (rejected) {
-        promise_settle(p, value, 1);
+        promise_claim_settle(p, value, 1);
       } else {
         /* NOT raw promise_settle(): go through the resolve path so a
          * promise value flattens and self-resolution is refused,
@@ -69,14 +71,14 @@ static void settle_call_out_promise(pending_call_t* cop, svalue_t* value, int re
          * the number 0 -- but any future form that fulfils with a
          * callback's return value (which may be a promise, possibly this
          * very one: that was an unreclaimable cycle) needs exactly this. */
-        promise_resolve_with(p, value);
+        promise_claim_resolve(p, value);
       }
     } else {
       svalue_t err;
       err.type = T_STRING;
       err.subtype = STRING_CONSTANT;
       err.u.string = "*call_out was removed before it ran";
-      promise_settle(p, &err, 1);
+      promise_claim_settle(p, &err, 1);
     }
   }
   free_promise(p);
@@ -419,7 +421,7 @@ promise_t* promise_for_call_out(LPC_INT handle) {
   }
   auto* cop = iter->second;
   if (!cop->promise) {
-    cop->promise = promise_alloc();
+    cop->promise = promise_alloc(PromiseKind::kCallOut);
   }
   cop->promise->ref++; /* the caller's reference */
   return cop->promise;
@@ -576,8 +578,6 @@ array_t* get_all_call_outs() {
       outbuffer_t tmpbuf;
       svalue_t tmpval;
 
-      tmpbuf.real_size = 0;
-      tmpbuf.buffer = nullptr;
 
       tmpval.type = T_FUNCTION;
       tmpval.u.fp = cop->function.f;
@@ -589,8 +589,7 @@ array_t* get_all_call_outs() {
       add_ref(cop->function.f->hdr.owner, "get_all_call_outs");
       vv->item[1].type = T_STRING;
       vv->item[1].subtype = STRING_SHARED;
-      vv->item[1].u.string = make_shared_string(tmpbuf.buffer);
-      FREE_MSTR(tmpbuf.buffer);
+      vv->item[1].u.string = make_shared_string(tmpbuf.c_str());
     }
     vv->item[2].type = T_NUMBER;
     vv->item[2].u.number = time_left(cop);
@@ -784,7 +783,7 @@ vm::Value int_call_out(bool walltime, vm::EfunArgs& f, vm::Arg fun) {
     } else {
       /* the classic form returns handle 0 without registering here; the
        * promise-shaped equivalent of "nothing was scheduled" */
-      p = promise_alloc();
+      p = promise_alloc(PromiseKind::kCallOut);
       svalue_t err;
       err.type = T_STRING;
       err.subtype = STRING_CONSTANT;

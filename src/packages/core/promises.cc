@@ -12,12 +12,14 @@
  */
 
 #ifdef F_PROMISE_CREATE
-vm::Value f_promise_create(vm::EfunArgs&) { return vm::Value::refed(promise_alloc()); }
+vm::Value f_promise_create(vm::EfunArgs&) {
+  return vm::Value::refed(promise_alloc(PromiseKind::kCreate));
+}
 #endif
 
 #ifdef F_PROMISE_RESOLVE
 void f_promise_resolve(vm::EfunArgs&, promise_t* p, std::optional<vm::Arg> value_arg) {
-  if (p->state != PROMISE_PENDING || p->resolving) {
+  if (promise_fate_committed(p)) {
     /* `resolving`: a prior resolve with a still-pending promise committed
      * this promise's fate to the adoption; without the check, a second
      * resolve/reject would race the adoption's delivery, silently
@@ -41,7 +43,7 @@ void f_promise_resolve(vm::EfunArgs&, promise_t* p, std::optional<vm::Arg> value
 
 #ifdef F_PROMISE_REJECT
 void f_promise_reject(vm::EfunArgs&, promise_t* p, std::optional<vm::Arg> reason) {
-  if (p->state != PROMISE_PENDING || p->resolving) {
+  if (promise_fate_committed(p)) {
     /* see promise_resolve: an in-flight adoption already commits the fate */
     error("promise_reject: promise is already settled.\n");
   }
@@ -103,7 +105,7 @@ static vm::Value promise_then_common(promise_t* p, funptr_t* on_fulfilled, funpt
     add_ref(giver, "promise_then");
   }
 
-  promise_t* chained = promise_alloc();
+  promise_t* chained = promise_alloc(PromiseKind::kThen);
   chained->ref++; /* one ref for the reaction, one for the return value */
   if (on_fulfilled) {
     on_fulfilled->hdr.ref++;
@@ -209,6 +211,10 @@ vm::Value f_async_yield(vm::EfunArgs&) {
   /* No arguments: return the yield promise. */
   return vm::Value::refed(promise_async_yield());
 }
+#endif
+
+#ifdef F_PROMISE_INFO
+vm::Value f_promise_info(vm::EfunArgs&) { return vm::Value::refed(build_promise_info()); }
 #endif
 
 #ifdef F_ASYNC_INFO

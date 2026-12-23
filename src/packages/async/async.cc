@@ -9,6 +9,11 @@
 #include <set>
 #include <string>
 #include <thread>
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#include "thirdparty/scope_guard/scope_guard.hpp"
+#endif
 
 #if HAVE_DIRENT_H
 #include <dirent.h>
@@ -50,6 +55,7 @@ struct Request {
   int flags;
   int ret;
   int handle;
+  uint32_t db_generation = 0; /* db_t::generation of `handle` at submit */
   std::string data;
   function_to_call_t* fun; /* callback form; null in the promise form */
   /* Promise form (issue #1319): settled at delivery instead of calling a
@@ -170,6 +176,14 @@ void do_stuff(void* (*func)(struct Request*), struct Request* data) {
   std::lock_guard<std::mutex> const lock(reqs_lock);
 
   if (reqs.empty()) {
+#ifdef __linux__
+    sigset_t mask;
+    sigset_t oldmask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGVTALRM);
+    pthread_sigmask(SIG_BLOCK, &mask, &oldmask);
+    DEFER { pthread_sigmask(SIG_SETMASK, &oldmask, nullptr); };
+#endif
     std::thread(thread_func).detach();
   }
 
@@ -182,6 +196,11 @@ void do_stuff(void* (*func)(struct Request*), struct Request* data) {
 
 void* gzreadthread(struct Request* req) {
   gzFile file = gzopen(req->path.c_str(), "rb");
+  if (!file) {
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
   req->ret = gzread(file, (void*)(req->data.data()), req->data.size());
   req->status = DONE;
   gzclose(file);
@@ -198,7 +217,18 @@ void* gzwritethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
                       req->flags & 1 ? O_CREAT | O_WRONLY | O_TRUNC : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
+  if (fd < 0) {
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
   gzFile file = gzdopen(fd, "wb");
+  if (!file) {
+    close(fd);
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
   req->ret = gzwrite(file, (void*)(req->data.data()), req->data.size());
   req->status = DONE;
   gzclose(file);
@@ -215,6 +245,11 @@ void* writethread(struct Request* req) {
   int const fd = open(req->path.c_str(),
                       req->flags & 1 ? O_CREAT | O_WRONLY | O_TRUNC : O_CREAT | O_WRONLY | O_APPEND,
                       S_IRWXU | S_IRWXG);
+  if (fd < 0) {
+    req->ret = -1;
+    req->status = DONE;
+    return nullptr;
+  }
 
   req->ret = write(fd, req->data.data(), req->data.size());
 
@@ -269,7 +304,12 @@ void* dbexecthread(struct Request* req) {
   // see add_db_exec
   db_t* db = find_db_conn(req->handle);
   int ret = -1;
-  if (db && db->type->execute) {
+  if (!db || db->generation != req->db_generation) {
+    /* Closed while queued -- and the handle may already name a NEW
+     * connection (db_close() then db_connect() reuses the slot), which the
+     * query must not run on. */
+    req->path = std::string("Database handle was closed before the query ran");
+  } else if (db->type->execute) {
     if (db->type->cleanup) {
       db->type->cleanup(&(db->c));
     }
@@ -322,7 +362,15 @@ void* getdirthread(struct Request* req) {
     // pointer, ~8 bytes) undersized it and memcpy of the ~280-byte dirent
     // overflowed the heap once a directory held enough entries.
     req->data.resize(static_cast<size_t>(i + 1) * sizeof(struct dirent));
-    memcpy(&((dirent*)(req->data.data()))[i], de, sizeof(*de));
+    // Copy the name only. readdir() packs its records as tightly as their
+    // names allow, so a record near the end of opendir()'s buffer is shorter
+    // than sizeof(struct dirent): copying a whole struct read past the end
+    // of that buffer (an ASan heap over-read on any large directory).
+    // handle_getdir() reads nothing but d_name.
+    dirent* slot = &((dirent*)(req->data.data()))[i];
+    memset(slot, 0, sizeof(*slot));
+    size_t const len = strnlen(de->d_name, sizeof(slot->d_name) - 1);
+    memcpy(slot->d_name, de->d_name, len);
     i++;
   }
 
@@ -417,8 +465,8 @@ int add_write(const char* fname, const char* buf, int size, char flags, function
 }
 
 #ifdef F_ASYNC_DB_EXEC
-int add_db_exec(int handle, const char* sql, function_to_call_t* fun, array_t* bound_args,
-                promise_t* prom) {
+int add_db_exec(int handle, uint32_t db_generation, const char* sql, function_to_call_t* fun,
+                array_t* bound_args, promise_t* prom) {
   auto* req = new Request();
   req->fun = fun;
   req->prom = prom;
@@ -426,6 +474,7 @@ int add_db_exec(int handle, const char* sql, function_to_call_t* fun, array_t* b
   req->type = ADBEXEC;
   capture_command_giver(req);
   req->handle = handle;
+  req->db_generation = db_generation;
   req->data = sql;
   return aio_db_exec(req);
 }
@@ -437,7 +486,7 @@ int add_db_exec(int handle, const char* sql, function_to_call_t* fun, array_t* b
    settles, so an error() in a cancel handler cannot leak it. */
 static void deliver_result(vm::Call& result, struct Request* req, int rejected) {
   if (req->prom) {
-    promise_settle(req->prom, result.arg(0).sv(), rejected);
+    promise_claim_settle(req->prom, result.arg(0).sv(), rejected);
     result.discard();
     return;
   }
@@ -471,7 +520,7 @@ void handle_getdir(struct Request* req) {
   array_t* ret = allocate_empty_array(ret_size);
   if (ret_size > 0) {
     for (int i = 0; i < ret_size; i++) {
-      auto de = ((struct dirent*)req->data.data())[i];
+      const auto& de = ((struct dirent*)req->data.data())[i];
       svalue_t* vp = &(ret->item[i]);
       vp->type = T_STRING;
       vp->subtype = STRING_MALLOC;
@@ -590,12 +639,35 @@ void check_reqs() {
 }
 
 void complete_all_asyncio() {
+  /* Wait for every request a worker still has, not only the queued ones: a
+   * worker moves a request from `reqs` to `current_works` as it starts on
+   * it, so an empty `reqs` used to let shutdown carry on (closing databases,
+   * freeing promises, destructing objects) under a request still running,
+   * whose completion was then never delivered. Both containers change under
+   * reqs_lock.
+   *
+   * Bounded, though: a request can block for good (an async_read() of a
+   * FIFO nobody writes, a database that stops answering), and shutdown must
+   * still finish. Past the deadline the stragglers are reported and left
+   * running, which is what happened to every in-flight request before. */
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (true) {
-    std::lock_guard<std::mutex> const lock(reqs_lock);
-
-    if (reqs.empty()) {
+    size_t queued;
+    size_t running;
+    {
+      std::lock_guard<std::mutex> const lock(reqs_lock);
+      queued = reqs.size();
+      running = current_works.size();
+    }
+    if (queued == 0 && running == 0) {
       break;
     }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      debug_message("async: shutting down with %zu queued and %zu running request(s) unfinished.\n",
+                    queued, running);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   check_reqs();
 }
@@ -630,7 +702,7 @@ vm::Value f_async_read(vm::EfunArgs& f, vm::StringArg file, std::optional<funptr
     fun = cb.release();
   } else {
     /* promise form: no callback, deliver by settling this (issue #1319) */
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   add_read(path, fun, prom);
@@ -663,7 +735,7 @@ vm::Value f_async_write(vm::EfunArgs& f, vm::StringArg file, vm::StringArg buf, 
     f.pop_back(1);
     fun = cb.release();
   } else {
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   add_write(path, buf.c_str(), buf.size(), flags, fun, prom);
@@ -695,7 +767,7 @@ vm::Value f_async_getdir(vm::EfunArgs& f, vm::StringArg dir, std::optional<funpt
     f.pop_back(1);
     fun = cb.release();
   } else {
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   add_getdir(path, fun, prom);
@@ -808,12 +880,12 @@ vm::Value f_async_db_exec(vm::EfunArgs& f, LPC_INT handle, vm::StringArg sql,
   // the returned svalue gets its own below.
   promise_t* prom = nullptr;
   if (!cb) {
-    prom = promise_alloc();
+    prom = promise_alloc(PromiseKind::kIo);
   }
 
   cb_ref.handed_off = true;
   bound_args_handed_off = true;
-  add_db_exec(handle, sql.c_str(), cb ? cb.release() : nullptr, bound_args, prom);
+  add_db_exec(handle, db->generation, sql.c_str(), cb ? cb.release() : nullptr, bound_args, prom);
   if (prom) {
     prom->ref++;
     return vm::Value::refed(prom);

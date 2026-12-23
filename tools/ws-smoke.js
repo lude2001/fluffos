@@ -566,6 +566,24 @@ async function main() {
         await waitFor(() => se.text.length > 50, 15000));
   wsE.close();
 
+  // A trailing marker alone misses a dropped middle window on Windows.
+  // Each 2048-byte window of base64 noise exceeds the 1024-byte PMD buffer.
+  const compressed = await connectWS(plain, 'telnet', false, true);
+  const probe = 'data/ws-burst-' + crypto.randomBytes(8).toString('hex') + '.txt';
+  const noise = crypto.randomBytes(6100).toString('base64');
+  fs.writeFileSync(path.join(suiteDir, probe), noise, { flag: 'wx' });
+  try {
+    const session = telnetSession(compressed);
+    await waitFor(() => session.text.length > 50, 15000);
+    session.sendText(`eval write(read_file("/${probe}")+"|BURST-"+"END|"); return 1\r\n`);
+    await waitFor(() => session.text.includes('|BURST-END|'), 15000);
+    check('pmd: consecutive compressed windows arrive byte-for-byte',
+          compressed.pmdActive && session.text.includes(noise + '|BURST-END|'));
+  } finally {
+    compressed.close();
+    fs.unlinkSync(path.join(suiteDir, probe));
+  }
+
   // 6. ascii subprotocol: same big burst through ws_ascii.cc's drain loop.
   //    ws_ascii.cc rejects binary frames outright (return -1 on
   //    lws_frame_is_binary(), closing the connection) -- send TEXT frames.

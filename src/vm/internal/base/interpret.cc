@@ -23,6 +23,7 @@
 #include "vm/internal/simul_efun.h"
 #include "compiler/internal/icode.h"  // for PUSH_WHAT
 #include "compiler/internal/lexer.h"  // for insstr, FIXME
+#include "debugger/debug_hook.h"
 #include "packages/core/sprintf.h"    // FIXME
 #include "packages/core/regexp.h"     // FIXME
 #include "packages/ops/ops.h"         // FIXME
@@ -105,6 +106,10 @@ void assign_lvalue_range(svalue_t* lval, svalue_t* from);
  * Must not bit-copy the heap box -- that double-frees it. */
 static void copy_range_lvalue_as_rvalue(svalue_t* dest, svalue_t* range_slot) {
   range_lvalue_t* box = range_slot->u.range_lv;
+  if (!box || !box->owner) {
+    error("Reference is invalid.\n");
+  }
+  check_range_lvalue_target(box);
   svalue_t* owner = box->owner;
   int ind1 = static_cast<int>(box->ind1);
   int ind2 = static_cast<int>(box->ind2);
@@ -155,8 +160,17 @@ static inline void replace_lvalue_with_value_on_stack(svalue_t* slot, const char
     tmp.u.number = *target->u.lvalue_byte;
   } else if (target->type == T_LVALUE_CODEPOINT && target->u.cp_lv) {
     codepoint_lvalue_t* cp = target->u.cp_lv;
-    tmp.u.number =
+    if (!cp->owner || cp->owner->type != T_STRING) {
+      error("Reference is invalid.\n");
+    }
+    UChar32 c =
         u8_egc_index_as_single_codepoint(cp->owner->u.string, SVALUE_STRLEN(cp->owner), cp->index);
+    if (c == -2 || c == 0) {
+      error("Index out of bounds in string index lvalue.\n");
+    } else if (c < 0) {
+      error("Indexed character is multi-codepoint.\n");
+    }
+    tmp.u.number = c;
   } else if (target->type == T_LVALUE_RANGE && target->u.range_lv) {
     copy_range_lvalue_as_rvalue(&tmp, target);
   } else if (is_indexed_lvalue(target)) {
@@ -399,7 +413,7 @@ ref_t* make_ref(void) {
 void push_object(object_t* ob) {
   STACK_INC;
 
-  if (!ob || (ob->flags & O_DESTRUCTED) || ob->flags & O_BEING_DESTRUCTED) {
+  if (!ob || (ob->flags & O_DESTRUCTED)) {
     *sp = const0u;
     return;
   }
@@ -867,6 +881,7 @@ void push_indexed_lvalue(int reverse) {
       }
       free_svalue(sp, "push_indexed_lvalue: 1");
       sp->type = T_LVALUE;
+      sp->subtype = 0;
       sp->u.lvalue = lv;
 #ifdef REF_RESERVED_WORD
       lv_owner_type = T_MAPPING;
@@ -929,6 +944,7 @@ void push_indexed_lvalue(int reverse) {
           error("Array index out of bounds\n");
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = lv->u.arr->item + ind;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_ARRAY;
@@ -959,6 +975,7 @@ void push_indexed_lvalue(int reverse) {
 #endif
       free_svalue(--sp, "push_indexed_lvalue: 2");
       sp->type = T_LVALUE;
+      sp->subtype = 0;
       sp->u.lvalue = lv;
       return;
     }
@@ -1005,6 +1022,7 @@ void push_indexed_lvalue(int reverse) {
         lv_owner = reinterpret_cast<refed_t*>(sp->u.arr);
 #endif
         (--sp)->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = (sp + 1)->u.arr->item + ind;
         break;
       }
@@ -1564,7 +1582,6 @@ static void add_svalue_type_name(outbuffer_t* buf, svalue_t* val) {
 
 [[noreturn]] void bad_argument_multiple_types(svalue_t* val, int* types, int arg, int instr) {
   outbuffer_t outbuf;
-  outbuf_zero(&outbuf);
   outbuf_addv(&outbuf, "Bad argument %d to EFUN %s%s\nExpected: ", arg, query_instr_name(instr),
               (instr < EFUN_BASE ? "" : "()"));
 
@@ -1580,14 +1597,12 @@ static void add_svalue_type_name(outbuffer_t* buf, svalue_t* val) {
   outbuf_add(&outbuf, "(");
   svalue_to_string(val, &outbuf, 0, 0, 0);
   outbuf_add(&outbuf, ").\n");
-  outbuf_fix(&outbuf);
-  error_needs_free(outbuf.buffer);
+  error_needs_free(outbuf.release());
 }
 
 [[noreturn]] void bad_argument(svalue_t* val, int type, int arg, int instr) {
   outbuffer_t outbuf;
 
-  outbuf_zero(&outbuf);
   outbuf_addv(&outbuf, "Bad argument %d to %s%s\nExpected: ", arg, query_instr_name(instr),
               (instr < EFUN_BASE ? "" : "()"));
 
@@ -1596,8 +1611,7 @@ static void add_svalue_type_name(outbuffer_t* buf, svalue_t* val) {
   outbuf_add(&outbuf, " Got: ");
   svalue_to_string(val, &outbuf, 0, 0, 0);
   outbuf_add(&outbuf, ".\n");
-  outbuf_fix(&outbuf);
-  error_needs_free(outbuf.buffer);
+  error_needs_free(outbuf.release());
 }
 
 void push_control_stack(int frkind) {
@@ -1633,7 +1647,7 @@ extern int playerchanged;
 void pop_control_stack() {
   DEBUG_CHECK(csp == (control_stack - 1), "Popped out of the control stack\n");
 #ifdef PROFILE_FUNCTIONS
-  if ((csp->framekind & FRAME_MASK) == FRAME_FUNCTION) {
+  if (frame_kind(csp->framekind) == FRAME_FUNCTION) {
     long secs, usecs, dsecs;
     function_t* cfp = &current_prog->function_table[csp->fr.table_index];
     int stof = 0;
@@ -1643,7 +1657,7 @@ void pop_control_stack() {
     cfp->self += dsecs;
 
     while ((csp - stof) != control_stack) {
-      if (((csp - stof - 1)->framekind & FRAME_MASK) == FRAME_FUNCTION) {
+      if (frame_kind((csp - stof - 1)->framekind) == FRAME_FUNCTION) {
         function_t* parent =
             &((csp - stof)->prog->function_table[(csp - stof - 1)->fr.table_index]);
         if (parent != cfp) {  // if it's recursion it's not really a child
@@ -1843,13 +1857,18 @@ void setup_varargs_variables(int actual, int local, int num_arg) {
 
 // Return function_t for findex, walking up the inheritance tree if necessary
 // TODO: return nullptr if not found
-std::pair<program_t*, int> get_function_at_index(program_t* prog, int findex) {
-  if (findex < 0 || findex > prog->last_inherited + prog->num_functions_defined) {
+std::pair<program_t*, int> get_function_at_index(program_t* prog, int findex, int* fio,
+                                                 int* vio) {
+  int const total_funcs = prog->last_inherited + prog->num_functions_defined;
+  if (findex < 0 || findex >= total_funcs) {
     return std::make_pair(nullptr, 0);
   }
   /* Walk up the inheritance tree to the real definition */
   if (prog->function_flags[findex] & FUNC_ALIAS) {
     findex = prog->function_flags[findex] & ~FUNC_ALIAS;
+    if (findex < 0 || findex >= total_funcs) {
+      return std::make_pair(nullptr, 0);
+    }
   }
 
   while (prog->function_flags[findex] & FUNC_INHERITED) {
@@ -1866,6 +1885,12 @@ std::pair<program_t*, int> get_function_at_index(program_t* prog, int findex) {
       }
     }
     findex -= prog->inherit[low].function_index_offset;
+    if (fio) {
+      *fio += prog->inherit[low].function_index_offset;
+    }
+    if (vio) {
+      *vio += prog->inherit[low].variable_index_offset;
+    }
     prog = prog->inherit[low].prog;
   }
   findex -= prog->last_inherited;
@@ -1924,8 +1949,8 @@ int fill_default_args(program_t* progp, function_t* funcp, int funflags, int num
       error("Driver Bug: Illegal default argument function name %s in %s\n",
             default_funcp->funcname, progp->filename);
     }
-    fp = sp + 1; /* the helper takes zero args */
     push_control_stack(FRAME_FUNCTION);
+    fp = sp + 1; /* the helper takes zero args */
     caller_type = ORIGIN_LOCAL;
     csp->pc = pc;
     csp->num_local_variables = 0;
@@ -2372,7 +2397,7 @@ std::shared_ptr<std::string> get_trace_id(control_stack_t* csp) {
   auto result = trace_id_cache.get(pc);
   if (!result) {
     auto _current_line = get_line_number_if_any();
-    std::string trace_id((csp->framekind & FRAME_MASK) == FRAME_FUNCTION
+    std::string trace_id(frame_kind(csp->framekind) == FRAME_FUNCTION
                              ? current_prog->function_table[csp->fr.table_index].funcname
                              : "");
     trace_id += " at ";
@@ -2394,7 +2419,7 @@ json get_trace_args(svalue_t* sp, int num_args) {
 json get_trace_context(control_stack_t* csp, svalue_t* sp) {
   auto context = json::object();
   if (CONFIG_INT(__RC_TRACE_CONTEXT__)) {
-    if ((csp->framekind & FRAME_MASK) == FRAME_FUNCTION) {
+    if (frame_kind(csp->framekind) == FRAME_FUNCTION) {
       auto num_args = current_prog->function_table[csp->fr.table_index].num_arg;
       context["args"] = get_trace_args(sp, num_args);
     }
@@ -2842,6 +2867,7 @@ static void index_slot_op(int op, svalue_t* container) {
   } else {
     STACK_INC;
     sp->type = T_LVALUE;
+    sp->subtype = 0;
     sp->u.lvalue = container;
     push_indexed_lvalue(0);
     lvalue_op(op);
@@ -2850,7 +2876,8 @@ static void index_slot_op(int op, svalue_t* container) {
   slot_op(op, dest);
 }
 
-void eval_instruction(char* p) {
+template <bool kDebugger>
+static void eval_instruction_impl(char* p) {
   DEBUG_CHECK(current_error_context == nullptr, "No error context");
 
   ScopedTracer _tracer(__PRETTY_FUNCTION__);
@@ -2902,6 +2929,21 @@ void eval_instruction(char* p) {
       /* this could be much more efficient ... */
       get_line_number_info((const char**)&f, &l);
       show_lpc_line(f, l);
+    }
+    // Source-level debugger (src/debugger/): breakpoints, stepping, pause.
+    // Compiled only into the debugger-capable instantiation (see
+    // eval_instruction() below), so the ordinary loop carries no trace of it.
+    if constexpr (kDebugger) {
+      uint32_t const dflags = g_lpc_debug_flags;
+      if (dflags) {
+        if (dflags == LPC_DEBUG_ATTACHED) {
+          if (--g_lpc_debug_poll_countdown <= 0) {
+            lpc_debugger_instruction_hook();
+          }
+        } else {
+          lpc_debugger_instruction_hook();
+        }
+      }
     }
     instruction = EXTRACT_UCHAR(pc++);
     if (trace_code) {
@@ -3003,6 +3045,7 @@ void eval_instruction(char* p) {
       case F_LOCAL_LVALUE:
         STACK_INC;
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = fp + EXTRACT_UCHAR(pc++);
 #ifdef REF_RESERVED_WORD
         lv_owner_type = 0; /* a frame slot has no container to keep alive */
@@ -3145,6 +3188,7 @@ void eval_instruction(char* p) {
           if (s->u.ref->lvalue) {
             STACK_INC;
             sp->type = T_LVALUE;
+            sp->subtype = 0;
             sp->u.lvalue = s->u.ref->lvalue;
             /* the outer ref keeps its own container alive for longer than
              * any ref made through it */
@@ -3644,6 +3688,7 @@ void eval_instruction(char* p) {
 
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           if (flags & FOREACH_LEFT_GLOBAL) {
             unsigned short idx = 0;
             LOAD2(idx, pc);
@@ -3687,6 +3732,7 @@ void eval_instruction(char* p) {
 
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           sp->u.lvalue = find_value(idx + variable_index_offset);
         } else if (flags & FOREACH_REF) {
           ref_t* ref = make_ref();
@@ -3731,6 +3777,7 @@ void eval_instruction(char* p) {
         } else {
           STACK_INC;
           sp->type = T_LVALUE;
+          sp->subtype = LVALUE_FOREACH;
           sp->u.lvalue = fp + EXTRACT_UCHAR(pc++);
         }
         break;
@@ -4179,7 +4226,10 @@ void eval_instruction(char* p) {
         auto pushed_args = EXTRACT_UCHAR(pc++) + num_varargs;
         num_varargs = 0;
 
-        auto result = get_function_at_index(current_object->prog, offset);
+        /* The offsets setup_new_frame() will compute, for an AROUND hook */
+        int callee_fio = 0;
+        int callee_vio = 0;
+        auto result = get_function_at_index(current_object->prog, offset, &callee_fio, &callee_vio);
         auto* progp = result.first;
         auto* funcp = &progp->function_table[result.second];
         DEBUG_CHECK(!progp || !funcp, "BUG: Invalid Program or Illegal function index.");
@@ -4216,7 +4266,7 @@ void eval_instruction(char* p) {
           }
           if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
               hook_dispatch_function_around(current_object, fname, "local", pushed_args, progp,
-                                            funcp->address, funcp)) {
+                                            funcp->address, funcp, callee_fio, callee_vio)) {
             break;
           }
         }
@@ -4265,6 +4315,11 @@ void eval_instruction(char* p) {
         bool inherited_is_async = false;
         program_t* inh_def_prog = nullptr;
         function_t* inh_def_funp = nullptr;
+        /* The offsets the frame below will run at, for an AROUND hook: this
+         * frame's, plus the inherit's, plus whatever setup_inherited_frame()
+         * walks inside temp_prog. */
+        int inh_fio = function_index_offset + ip->function_index_offset;
+        int inh_vio = variable_index_offset + ip->variable_index_offset;
         {
           int roff = offset;
           if (temp_prog->function_flags[roff] & FUNC_ALIAS) {
@@ -4273,7 +4328,7 @@ void eval_instruction(char* p) {
           auto rflags = temp_prog->function_flags[roff];
           inherited_is_async = (rflags & FUNC_ASYNC) != 0;
           if (!(rflags & (FUNC_PROTOTYPE | FUNC_UNDEFINED))) {
-            auto result = get_function_at_index(temp_prog, roff);
+            auto result = get_function_at_index(temp_prog, roff, &inh_fio, &inh_vio);
             if (result.first != nullptr) {
               inh_def_prog = result.first;
               inh_def_funp = &result.first->function_table[result.second];
@@ -4314,7 +4369,8 @@ void eval_instruction(char* p) {
           }
           if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
               hook_dispatch_function_around(current_object, fname, "local", pushed_args,
-                                            inh_def_prog, inh_def_funp->address, inh_def_funp)) {
+                                            inh_def_prog, inh_def_funp->address, inh_def_funp,
+                                            inh_fio, inh_vio)) {
             break;
           }
         }
@@ -4491,6 +4547,7 @@ void eval_instruction(char* p) {
           error("Class has no corresponding member.\n");
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = arr->item + i;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_CLASS;
@@ -4567,6 +4624,7 @@ void eval_instruction(char* p) {
           mapping_too_large();
         }
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = slot;
 #ifdef REF_RESERVED_WORD
         lv_owner_type = T_MAPPING;
@@ -4871,16 +4929,14 @@ void eval_instruction(char* p) {
           }
           default: {
             outbuffer_t outbuf;
-            outbuf_zero(&outbuf);
             svalue_to_string(sp, &outbuf, 0, 0, 1);
-            outbuf_fix(&outbuf);
+            /* release() hands over a malloced LPC string of exactly the right
+             * size, which becomes the result as is (#1517). */
+            char* const text = outbuf.release();
             free_svalue(sp, "F_TEMPLATE_COERCE");
             sp->type = T_STRING;
             sp->subtype = STRING_MALLOC;
-            sp->u.string = string_copy(outbuf.buffer ? outbuf.buffer : "", "F_TEMPLATE_COERCE");
-            if (outbuf.buffer) {
-              FREE(outbuf.buffer);
-            }
+            sp->u.string = text ? text : string_copy("", "F_TEMPLATE_COERCE");
             break;
           }
         }
@@ -4919,6 +4975,7 @@ void eval_instruction(char* p) {
         LOAD2(idx, pc);
         STACK_INC;
         sp->type = T_LVALUE;
+        sp->subtype = 0;
         sp->u.lvalue = find_value(idx + variable_index_offset);
 #ifdef REF_RESERVED_WORD
         lv_owner_type = 0; /* nor does an object variable */
@@ -4979,10 +5036,10 @@ void eval_instruction(char* p) {
         f_extract_range(1);
         break;
       case F_RETURN_ZERO: {
-        if (csp->framekind & FRAME_CATCH) {
+        if (frame_kind(csp->framekind) == FRAME_CATCH) {
           free_svalue(&catch_value, "F_RETURN_ZERO");
           catch_value = const0;
-          while (csp->framekind & FRAME_CATCH) {
+          while (frame_kind(csp->framekind) == FRAME_CATCH) {
             pop_control_stack();
           }
           csp->framekind |= FRAME_RETURNED_FROM_CATCH;
@@ -5010,10 +5067,10 @@ void eval_instruction(char* p) {
       case F_RETURN: {
         svalue_t sv;
 
-        if (csp->framekind & FRAME_CATCH) {
+        if (frame_kind(csp->framekind) == FRAME_CATCH) {
           free_svalue(&catch_value, "F_RETURN");
           catch_value = const0;
-          while (csp->framekind & FRAME_CATCH) {
+          while (frame_kind(csp->framekind) == FRAME_CATCH) {
             pop_control_stack();
           }
           csp->framekind |= FRAME_RETURNED_FROM_CATCH;
@@ -5366,6 +5423,39 @@ void eval_instruction(char* p) {
   } /* while (1) */
 }
 
+/*
+ * The interpreter loop exists twice: eval_instruction_impl<false> is the
+ * ordinary one, and eval_instruction_impl<true> also calls the source
+ * debugger's per-instruction hook. Each entry picks one; the choice is not
+ * re-made per instruction. Without a debugger client attached the running loop
+ * is therefore exactly the ordinary interpreter -- even a never-taken hook test
+ * inside it measurably slowed dispatch (src/debugger/DESIGN.md section 18.2).
+ *
+ * A client can only attach while no LPC is running (its transport is serviced
+ * from the idle main loop until then), so every evaluation after an attach
+ * starts in the debugger-capable loop. One that is running when the client
+ * detaches just finishes there with the hook idle (g_lpc_debug_flags == 0).
+ */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void eval_instruction_debug(char* p) {
+  DEFER { lpc_debugger_on_eval_exit(); };
+  eval_instruction_impl<true>(p);
+}
+
+void eval_instruction(char* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  if (__builtin_expect(!!(g_lpc_debug_flags), 0)) {
+#else
+  if (g_lpc_debug_flags) {
+#endif
+    eval_instruction_debug(p);
+  } else {
+    eval_instruction_impl<false>(p);
+  }
+}
+
 static void do_catch(char* pc, unsigned int new_pc_offset) {
   error_context_t econ;
 #ifdef DEBUG
@@ -5409,9 +5499,7 @@ static void do_catch(char* pc, unsigned int new_pc_offset) {
       pop_context(&econ);
       error("Can't catch eval cost too big error.\n");
     }
-    if (too_deep_error) {
-      too_deep_error = 0;
-    }
+    eval_note_caught_error();
   }
   pop_context(&econ);
 }
@@ -5610,8 +5698,19 @@ int is_static(const char* fun, object_t* ob) {
  * driver which cache function numbers to optimize away function lookup.
  * The return value is left on the stack.
  * Currently: heart_beats, simul_efuns, master applies.
+ *
+ * dispatch_hooks is false only for the redo of a call whose function hooks
+ * already ran and recompiled the target (see hook_call_target_state()).
  */
+static void call_direct_impl(object_t* ob, int offset, int origin, int num_arg,
+                             bool dispatch_hooks);
+
 void call_direct(object_t* ob, int offset, int origin, int num_arg) {
+  call_direct_impl(ob, offset, origin, num_arg, true);
+}
+
+static void call_direct_impl(object_t* ob, int offset, int origin, int num_arg,
+                             bool dispatch_hooks) {
   function_t* funp;
   program_t* prog = ob->prog;
 
@@ -5621,6 +5720,9 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
   bool is_async = false;
   program_t* def_prog = nullptr;
   function_t* def_funp = nullptr;
+  /* The offsets setup_new_frame() will compute, for an AROUND hook */
+  int def_fio = 0;
+  int def_vio = 0;
   {
     int roff = offset;
     if (prog->function_flags[roff] & FUNC_ALIAS) {
@@ -5629,7 +5731,7 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
     auto rflags = prog->function_flags[roff];
     is_async = (rflags & FUNC_ASYNC) != 0;
     if (!(rflags & (FUNC_PROTOTYPE | FUNC_UNDEFINED))) {
-      auto result = get_function_at_index(prog, roff);
+      auto result = get_function_at_index(prog, roff, &def_fio, &def_vio);
       if (result.first != nullptr) {
         def_prog = result.first;
         def_funp = &result.first->function_table[result.second];
@@ -5638,9 +5740,14 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
     }
   }
 
-  if (def_funp && (g_hook_mask & (HOOK_MASK_LPC_FUNC_ENTRY | HOOK_MASK_LPC_FUNC_AROUND))) {
-    const char* fname = def_funp->funcname;
+  if (dispatch_hooks && def_funp &&
+      (g_hook_mask & (HOOK_MASK_LPC_FUNC_ENTRY | HOOK_MASK_LPC_FUNC_AROUND))) {
+    /* Hold the (shared) name: it is ob's program's, which a handler can free
+     * by recompiling ob while later attachments still match against it. */
+    const char* const fname = ref_string(def_funp->funcname);
+    DEFER { free_string(fname); };
     const char* oname = origin_to_name(origin);
+    uint32_t const prog_generation = ob->prog_generation;
     if (g_hook_mask & HOOK_MASK_LPC_FUNC_ENTRY) {
       svalue_t answered{};
       HookGateResult gr = hook_dispatch_function_before(ob, fname, oname, num_arg, &answered);
@@ -5667,9 +5774,40 @@ void call_direct(object_t* ob, int offset, int origin, int num_arg) {
         error("Function call refused by hook.\n");
       }
     }
+    /* `prog`, `def_prog`, `def_funp` and `offset` belong to ob's program from
+     * before the handlers ran. Checked before AROUND (which reads def_funp)
+     * and after. A destructed target answers 0, like a missing function; a
+     * recompiled one is called again by name in its new program, without
+     * the hooks, which have had their say. Returns true if the call is done. */
+    auto settled = [&]() {
+      switch (hook_call_target_state(ob, prog_generation, num_arg)) {
+        case HookTargetState::Destructed:
+          push_number(0);
+          return true;
+        case HookTargetState::Recompiled: {
+          auto entry = apply_cache_lookup(fname, ob->prog);
+          if (!entry.progp) {
+            pop_n_elems(num_arg);
+            error("%s() is gone: a hook handler recompiled /%s without it.\n", fname,
+                  ob->obname);
+          }
+          call_direct_impl(ob, entry.runtime_index, origin, num_arg, false);
+          return true;
+        }
+        case HookTargetState::Unchanged:
+          break;
+      }
+      return false;
+    };
+    if (settled()) {
+      return;
+    }
     if ((g_hook_mask & HOOK_MASK_LPC_FUNC_AROUND) &&
         hook_dispatch_function_around(ob, fname, oname, num_arg, def_prog, def_funp->address,
-                                      def_funp)) {
+                                      def_funp, def_fio, def_vio)) {
+      return;
+    }
+    if (settled()) {
       return;
     }
   }
@@ -6366,6 +6504,9 @@ void restore_context(error_context_t* econ) {
 
   while (csp > econ->save_csp) {
     pop_control_stack();
+  }
+  if (g_lpc_debug_flags & LPC_DEBUG_STEPPING) {
+    lpc_debugger_on_eval_exit();
   }
 
   while (cgsp != econ->save_cgsp) {

@@ -92,6 +92,15 @@ bool hooks_eval_slowpath();
 void hooks_on_set_eval();
 int64_t hooks_eval_credit();
 
+struct HookEvalState {
+  int64_t credit = 0;
+  int64_t allow_used = 0;
+  int exempt = 0;
+  int64_t saved_at_ns = 0;
+};
+HookEvalState hooks_save_and_clear_eval_state();
+void hooks_restore_eval_state(const HookEvalState& st);
+
 /* True when a live handler may want to extend / restore the eval timer. */
 inline bool hooks_eval_may_continue() {
   return g_hook_eval_active != 0 && hooks_eval_slowpath();
@@ -119,11 +128,27 @@ HookGateResult hook_dispatch_function_before(object_t* target, const char* fn, c
                                              int num_arg, svalue_t* out);
 void hook_dispatch_function_after(object_t* target, const char* fn, const char* origin, int num_arg);
 
+/* For a function call whose BEFORE/AROUND handlers have just run (arbitrary
+ * LPC) and that is about to use the program it looked up beforehand.
+ * - Destructed: the target was destructed; the call's num_arg args have
+ *   been popped and the call does not happen.
+ * - Recompiled: prog_generation moved off `generation`, so the looked-up
+ *   program may be freed. The args are left in place: the caller redoes the
+ *   call against the new program, without dispatching the hooks again, as if
+ *   the recompile had happened just before the call.
+ * - Unchanged: carry on. */
+enum class HookTargetState { Unchanged, Destructed, Recompiled };
+HookTargetState hook_call_target_state(object_t* ob, uint32_t generation, int num_arg);
+
 /* AROUND for function: if any match, runs the highest-priority AROUND instead
- * of the body. The handler uses hook_proceed() to run the real call.
- * Returns true if an AROUND handled the call (result left on stack). */
+ * of the body. The handler uses hook_proceed() to run the real call, in
+ * `prog` at the given function/variable index offsets -- those of the program
+ * defining funp within target, NOT whatever offsets happen to be live (the
+ * caller's). Returns true if an AROUND handled the call (result left on
+ * stack). */
 bool hook_dispatch_function_around(object_t* target, const char* fn, const char* origin, int num_arg,
-                                   program_t* prog, unsigned short address, function_t* funp);
+                                   program_t* prog, unsigned short address, function_t* funp,
+                                   int function_index_offset, int variable_index_offset);
 
 /* efun:<name> — before the C efun runs. name is instrs[].name (no "efun:" prefix).
  * On return, *filter_ob_out (when non-null) is the first live object argument

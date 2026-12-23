@@ -39,6 +39,10 @@ extern int socketpair_win32(SOCKET socks[2], int make_overlapped);  // in socket
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <pthread.h>
+#include "thirdparty/scope_guard/scope_guard.hpp"
+#endif
 
 namespace {
 
@@ -111,7 +115,7 @@ std::vector<ChildExitNote> g_exit_notes;
 
 void reject_with_number(promise_t* p, LPC_INT n) {
   vm::Value reason(n);
-  promise_settle(p, reason.get(), 1);
+  promise_claim_settle(p, reason.get(), 1);
 }
 
 void append_capped(std::string& dest, const char* data, size_t len) {
@@ -315,7 +319,7 @@ void fulfill_handle_promise(int id) {
   promise_clear_cancel_handler(p);
   {
     vm::Value result = external_result(h->out, h->err, h->exit_code);
-    promise_settle(p, result.get(), 0);
+    promise_claim_settle(p, result.get(), 0);
   }
   free_promise(p);
   if (h->ephemeral) {
@@ -355,10 +359,8 @@ void abort_handle(int id, int kill_child) {
     /* Clear first: settle(reject) would otherwise fire the cancel handler
      * and free_promise a second time. */
     promise_clear_cancel_handler(p);
-    if (p->state == PROMISE_PENDING) {
-      vm::Value reason = vm::Value::str_constant("*external process aborted");
-      promise_settle(p, reason.get(), 1);
-    }
+    vm::Value reason = vm::Value::str_constant("*external process aborted");
+    promise_claim_settle(p, reason.get(), 1);
     free_promise(p);
   }
   h->state = HandleState::Done;
@@ -489,7 +491,9 @@ void arm_pipe_reader(ExternalHandle* h, int id, int stream, evutil_socket_t fd) 
     h->ev_err = ev;
     h->err_fd = fd;
   }
-  event_add(ev, nullptr);
+  if (event_add(ev, nullptr) != 0) {
+    debug_message("external: event_add(pipe reader) failed.\n");
+  }
 }
 
 void close_stdin_write(ExternalHandle* h) {
@@ -538,7 +542,9 @@ void arm_stdin_writer(ExternalHandle* h, int id) {
     h->ev_in = event_new(g_event_base, h->in_fd, EV_WRITE | EV_PERSIST, on_handle_stdin_writable,
                          reinterpret_cast<void*>(static_cast<intptr_t>(id)));
   }
-  event_add(h->ev_in, nullptr);
+  if (h->ev_in && event_add(h->ev_in, nullptr) != 0) {
+    debug_message("external: event_add(stdin writer) failed.\n");
+  }
 }
 
 void flush_stdin(ExternalHandle* h, int id) {
@@ -780,12 +786,24 @@ int spawn_handle_posix(ExternalHandle* h, int id) {
   flush_stdin(h, id);
 
   uint64_t const gen = h->gen;
+#ifdef __linux__
+  sigset_t sig_mask;
+  sigset_t old_sig_mask;
+  sigemptyset(&sig_mask);
+  sigaddset(&sig_mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &sig_mask, &old_sig_mask);
+  DEFER { pthread_sigmask(SIG_SETMASK, &old_sig_mask, nullptr); };
+#endif
   std::thread([id, gen, pid]() {
     siginfo_t si{};
     /* WNOWAIT leaves the zombie so the pid cannot be recycled until the
      * main thread reaps in drain_child_exits(). kill() between waitid and
      * drain therefore cannot hit a reused pid. */
-    if (waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == -1) {
+    int wr = 0;
+    do {
+      wr = waitid(P_PID, pid, &si, WEXITED | WNOWAIT);
+    } while (wr == -1 && errno == EINTR);
+    if (wr == -1) {
       post_child_exit(ChildExitNote{id, gen, -1, pid});
       return;
     }
@@ -936,7 +954,7 @@ int spawn_handle(ExternalHandle* h, int id) {
 /* Spawn a Created handle. On failure the handle is deleted and the
  * returned promise is already rejected (caller just returns it). */
 promise_t* start_created_handle(ExternalHandle* h, int id) {
-  promise_t* p = promise_alloc();
+  promise_t* p = promise_alloc(PromiseKind::kExternal);
   int const rc = spawn_handle(h, id);
   if (rc < 0) {
     g_handles[id - 1] = nullptr;
@@ -1039,7 +1057,7 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
   set_close_callback(fd, arg3);
   sock->owner_ob = current_object;
   sock->mode = STREAM;
-  sock->state = STATE_DATA_XFER;
+  socket_set_state(fd, STATE_DATA_XFER);
   memset(reinterpret_cast<char*>(&sock->l_addr), 0, sizeof(sock->l_addr));
   memset(reinterpret_cast<char*>(&sock->r_addr), 0, sizeof(sock->r_addr));
   sock->owner_ob = current_object;
@@ -1053,8 +1071,9 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
 
   current_object->flags |= O_EFUN_SOCKET;
 
-  event_add(sock->ev_write, nullptr);
-  event_add(sock->ev_read, nullptr);
+  if (event_add(sock->ev_write, nullptr) != 0 || event_add(sock->ev_read, nullptr) != 0) {
+    debug(external_start, "external_start: event_add() failed for fd %d.\n", fd);
+  }
 
   pid_t pid;
   char* newenviron[] = {nullptr};
@@ -1073,14 +1092,28 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
   debug(external_start, "external_start: Launching external command '%s %s', pid: %jd.\n",
         external_cmd[which], args->type == T_STRING ? args->u.string : "<ARRAY>", (intmax_t)pid);
 
+#ifdef __linux__
+  sigset_t sig_mask;
+  sigset_t old_sig_mask;
+  sigemptyset(&sig_mask);
+  sigaddset(&sig_mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &sig_mask, &old_sig_mask);
+  DEFER { pthread_sigmask(SIG_SETMASK, &old_sig_mask, nullptr); };
+#endif
   std::thread([=]() {
-    int status;
-    do {
-      const int s = waitpid(pid, &status, WUNTRACED | WCONTINUED);
+    int status = 0;
+    for (;;) {
+      const pid_t s = waitpid(pid, &status, WUNTRACED | WCONTINUED);
       if (s == -1) {
+        if (errno == EINTR) {
+          continue;
+        }
         return;
       }
-    } while (!WIFEXITED(status) && !WIFSIGNALED(status));
+      if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        return;
+      }
+    }
   }).detach();
 
   return fd;
@@ -1136,7 +1169,7 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
   set_close_callback(fd, arg3);
   sock->owner_ob = current_object;
   sock->mode = STREAM;
-  sock->state = STATE_DATA_XFER;
+  socket_set_state(fd, STATE_DATA_XFER);
   memset(reinterpret_cast<char*>(&sock->l_addr), 0, sizeof(sock->l_addr));
   memset(reinterpret_cast<char*>(&sock->r_addr), 0, sizeof(sock->r_addr));
   sock->owner_ob = current_object;
@@ -1150,8 +1183,9 @@ int external_start(int which, svalue_t* args, svalue_t* arg1, svalue_t* arg2, sv
 
   current_object->flags |= O_EFUN_SOCKET;
 
-  event_add(sock->ev_write, NULL);
-  event_add(sock->ev_read, NULL);
+  if (event_add(sock->ev_write, NULL) != 0 || event_add(sock->ev_read, NULL) != 0) {
+    debug(external_start, "external_start: event_add() failed for fd %d.\n", fd);
+  }
 
   PROCESS_INFORMATION processInfo{};
   if (!win32_create_process(&cmdline, reinterpret_cast<HANDLE>(sv[0]),
@@ -1232,7 +1266,7 @@ vm::Value f_external_run(vm::EfunArgs&, LPC_INT handle) {
     error("external_run: handle has already been started.\n");
   }
   if (!check_valid_socket("external", -1, current_object, "N/A", -1)) {
-    promise_t* p = promise_alloc();
+    promise_t* p = promise_alloc(PromiseKind::kExternal);
     reject_with_number(p, EESECURITY);
     return vm::Value::refed(p);
   }
@@ -1244,7 +1278,7 @@ vm::Value f_external_run(vm::EfunArgs&, LPC_INT handle) {
   }
 
   int const rc = spawn_handle(h, id);
-  promise_t* p = promise_alloc();
+  promise_t* p = promise_alloc(PromiseKind::kExternal);
   if (rc < 0) {
     reject_with_number(p, rc);
     return vm::Value::refed(p);
@@ -1267,7 +1301,7 @@ vm::Value f_external_start(vm::EfunArgs& f, LPC_INT command, vm::Arg args,
      * ({ stdout, stderr, exit_code }). Classic 4/5-arg path below is
      * unchanged. Drive stdin on a handle with external_write(). */
     if (!check_valid_socket("external", -1, current_object, "N/A", -1)) {
-      promise_t* p = promise_alloc();
+      promise_t* p = promise_alloc(PromiseKind::kExternal);
       reject_with_number(p, EESECURITY);
       return vm::Value::refed(p);
     }

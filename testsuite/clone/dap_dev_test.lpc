@@ -1,0 +1,7 @@
+private int calls;
+
+string dev_test() {
+  calls++;  // DAP_LPCCP_STOP
+  printf("dap-lpccp:%d\n", calls);
+  return sprintf("{\"calls\":%d}", calls);
+}

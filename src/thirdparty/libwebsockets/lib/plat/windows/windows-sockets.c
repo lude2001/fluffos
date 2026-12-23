@@ -40,6 +40,13 @@ int
 lws_send_pipe_choked(struct lws *wsi)
 {	struct lws *wsi_eff;
 
+#if !defined(LWS_WITHOUT_EXTENSIONS)
+	/* Like unix-sockets.c, let the stream finish its compressed message
+	 * before accepting another write, including on a shared h2 socket. */
+	if (wsi->ws && wsi->ws->tx_draining_ext)
+		return 1;
+#endif
+
 #if defined(LWS_WITH_HTTP2)
 	wsi_eff = lws_get_network_wsi(wsi);
 

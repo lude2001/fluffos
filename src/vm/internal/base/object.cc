@@ -1,5 +1,6 @@
 #include "base/std.h"
 
+#include <cerrno>
 #include <chrono>
 #include <climits>  // for INT_MAX
 #include <ctype.h>  // for isdigit
@@ -32,6 +33,54 @@ typedef void* gzFile;  // dead parameter slot; compressed-save paths compile out
 #include "vm/internal/simulate.h"
 #include "ghc/filesystem.hpp"
 namespace fs = ghc::filesystem;
+
+namespace {
+/* object_t::flags is a set of independent bits. Two flags once shared a bit
+ * by accident (O_NOTIFY_DESTRUCT with O_HEART_BEAT): give a new flag its own
+ * bit and list it here. The one deliberate overlap is O_LISTENER, which is
+ * the same bit as O_ENABLE_COMMANDS (or O_CATCH_TELL), so only O_LISTENER is
+ * listed. */
+constexpr unsigned kObjectFlags[] = {
+    O_HEART_BEAT,
+#ifndef NO_WIZARDS
+    O_IS_WIZARD,
+#endif
+    O_LISTENER,
+    O_CLONE,
+    O_DESTRUCTED,
+    O_NOTIFY_DESTRUCT,
+    O_ONCE_INTERACTIVE,
+    O_RESET_STATE,
+    O_WILL_CLEAN_UP,
+    O_VIRTUAL,
+#ifdef F_SET_HIDE
+    O_HIDDEN,
+#endif
+#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
+    O_EFUN_SOCKET,
+#endif
+    O_WILL_RESET,
+#ifndef OLD_ED
+    O_IN_EDIT,
+#endif
+    O_BEING_DESTRUCTED,
+#ifndef NO_SNOOP
+    O_SNOOP,
+#endif
+};
+
+constexpr bool object_flags_disjoint() {
+  unsigned seen = 0;
+  for (unsigned flag : kObjectFlags) {
+    if (seen & flag) {
+      return false;
+    }
+    seen |= flag;
+  }
+  return seen <= 0xffffu; /* object_t::flags is an unsigned short */
+}
+static_assert(object_flags_disjoint(), "two object_t flags share a bit (see kObjectFlags)");
+}  // namespace
 
 #include "packages/core/add_action.h"  // for remove_living_name
 #include "packages/core/call_out.h"    // for remove_all_call_out
@@ -88,6 +137,39 @@ static void reset_restore_scratch() {
     sizes = nullptr;
   }
 }
+
+/* The scratch state (save_svalue_depth, max_depth, sizes[]) belongs to one
+ * top-level restore of a compound value. Opened around it, this starts that
+ * restore from clean state and releases it on every way out -- the normal
+ * return and any error() inside the restore helpers alike -- so no error
+ * site has to remember to (several did not, until each was found).
+ *
+ * It SAVES the state it found and puts it back, because a restore can start
+ * while another is still live: error() runs the master's error handler
+ * BEFORE it throws, i.e. before the failing restore's scope unwinds, and
+ * that handler may restore_variable() / restore_object() itself. Without
+ * the save it would start from the failing restore's depth and sizes[] and
+ * skip its own sizing pass. */
+namespace {
+struct RestoreScratchScope {
+  int saved_depth = save_svalue_depth;
+  int saved_max_depth = max_depth;
+  int* saved_sizes = sizes;
+
+  RestoreScratchScope() {
+    save_svalue_depth = max_depth = 0;
+    sizes = nullptr;
+  }
+  RestoreScratchScope(const RestoreScratchScope&) = delete;
+  RestoreScratchScope& operator=(const RestoreScratchScope&) = delete;
+  ~RestoreScratchScope() {
+    reset_restore_scratch();  // this restore's own sizes[]
+    save_svalue_depth = saved_depth;
+    max_depth = saved_max_depth;
+    sizes = saved_sizes;
+  }
+};
+}  // namespace
 
 // restore_array()/restore_mapping()/restore_class() recurse in lockstep
 // with the one-shot sizing pre-pass (restore_size()/restore_internal_size(),
@@ -914,8 +996,7 @@ static int restore_mapping(char** str, svalue_t* sv) {
         free_mapping(m);
         free_svalue(&key, "restore_mapping: out of memory");
         free_svalue(&value, "restore_mapping: out of memory");
-        reset_restore_scratch();  // error() below skips restore_svalue's cleanup
-        error("Out of memory\n");
+        error("Out of memory\n");  // RestoreScratchScope resets the scratch state
       }
     }
 
@@ -924,8 +1005,7 @@ static int restore_mapping(char** str, svalue_t* sv) {
       free_mapping(m);
       free_svalue(&key, "restore_mapping: mapping too large");
       free_svalue(&value, "restore_mapping: mapping too large");
-      reset_restore_scratch();  // mapping_too_large() error()s past the cleanup
-      mapping_too_large();
+      mapping_too_large();  // error()s; RestoreScratchScope resets the scratch state
     }
 
     elt = new_map_node();
@@ -970,13 +1050,8 @@ static int restore_class(char** str, svalue_t* ret) {
     return ROB_CLASS_ERROR;
   }
 
-  if (size < 0 || size > CONFIG_INT(__MAX_ARRAY_SIZE__)) {
-    // Same reasoning as restore_array()'s guard above: allocate_class_by_size()
-    // now validates and error()s cleanly on an out-of-range size (previously
-    // it didn't validate at all), but that error() still needs to run before
-    // it leaves save_svalue_depth/sizes[] dirty for the next restore.
-    reset_restore_scratch();
-  }
+  // allocate_class_by_size() validates `size` and error()s cleanly on an
+  // out-of-range one; RestoreScratchScope resets the scratch state on the way.
   // Owned via RAII -- same reasoning as restore_array()'s v_owned above: a
   // nested restore call below can throw and skip the goto-based `error:`
   // cleanup, leaking this class.
@@ -1080,14 +1155,8 @@ static int restore_array(char** str, svalue_t* ret) {
     return ROB_ARRAY_ERROR;
   }
 
-  if (size < 0 || size > CONFIG_INT(__MAX_ARRAY_SIZE__)) {
-    // Unlike the two restore_mapping() error sites, allocate_array()'s own
-    // "Illegal array size" error() below was unguarded: it skips
-    // restore_svalue()'s cleanup the same way OOM/mapping-too-large do,
-    // leaving save_svalue_depth/sizes[] dirty for the *next* restore_svalue()
-    // call, which can then read a stale/uninitialized sizes[] entry.
-    reset_restore_scratch();
-  }
+  // allocate_array() error()s on an out-of-range `size` ("Illegal array
+  // size"); RestoreScratchScope resets the scratch state on the way.
   // Owned via RAII: a nested restore_mapping()/restore_array()/
   // restore_class() call below can itself throw (a deeper oversized
   // element, OOM, mapping-too-large), which would skip the goto-based
@@ -1257,7 +1326,8 @@ int restore_svalue(char* cp, svalue_t* v) {
   switch (c = *cp++) {
     case '"':
       return restore_string(cp, v);
-    case '(':
+    case '(': {
+      RestoreScratchScope const scratch;
       if (*cp == '{') {
         cp++;
         ret = restore_array(&cp, v);
@@ -1269,15 +1339,8 @@ int restore_svalue(char* cp, svalue_t* v) {
       } else {
         ret = ROB_GENERAL_ERROR;
       }
-
-      if (save_svalue_depth) {
-        save_svalue_depth = max_depth = 0;
-        if (sizes) {
-          FREE((char*)sizes);
-        }
-        sizes = (int*)nullptr;
-      }
       return ret;
+    }
 
     case '-':
     case '0':
@@ -1318,24 +1381,19 @@ static int safe_restore_svalue(char* cp, svalue_t* v) {
       }
       break;
     case '(': {
-      if (*cp == '{') {
-        cp++;
-        ret = restore_array(&cp, &val);
-      } else if (*cp == '[') {
-        cp++;
-        ret = restore_mapping(&cp, &val);
-      } else if (*cp++ == '/') {
-        ret = restore_class(&cp, &val);
-      } else {
-        return ROB_GENERAL_ERROR;
-      }
-
-      if (save_svalue_depth) {
-        save_svalue_depth = max_depth = 0;
-        if (sizes) {
-          FREE((char*)sizes);
+      {
+        RestoreScratchScope const scratch;
+        if (*cp == '{') {
+          cp++;
+          ret = restore_array(&cp, &val);
+        } else if (*cp == '[') {
+          cp++;
+          ret = restore_mapping(&cp, &val);
+        } else if (*cp++ == '/') {
+          ret = restore_class(&cp, &val);
+        } else {
+          return ROB_GENERAL_ERROR;
         }
-        sizes = (int*)nullptr;
       }
       if (ret) {
         return ret;
@@ -1730,7 +1788,9 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
 
   if (!success) {
     debug_message("Failed to completely save file. Disk could be full.\n");
-    std::remove(tmp_name);
+    if (std::remove(tmp_name) != 0 && errno != ENOENT) {
+      debug_perror("save_object: remove", tmp_name);
+    }
   } else {
     std::error_code error_code;
     auto base = fs::current_path(error_code);
@@ -1738,7 +1798,9 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
     if (error_code) {
       debug_message("Failed to rename /%s to /%s: Error: %d (%s)\n", tmp_name, file,
                     error_code.value(), error_code.message().c_str());
-      std::remove(tmp_name);
+      if (std::remove(tmp_name) != 0 && errno != ENOENT) {
+        debug_perror("save_object: remove", tmp_name);
+      }
       debug_message("Failed to save object!\n");
       // The save file was never created: report the failure to the caller
       // instead of returning the byte count as a success.
@@ -1749,7 +1811,9 @@ int save_object(object_t* ob, const char* file, int save_zeros) {
       strcpy(buf, file);
       len = strlen(buf) - SAVE_EXTENSION_GZ_LENGTH;
       strcpy(buf + len, SAVE_EXTENSION);
-      std::remove(buf);
+      if (std::remove(buf) != 0 && errno != ENOENT) {
+        debug_perror("save_object: remove", buf);
+      }
     }
   }
 

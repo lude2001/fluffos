@@ -167,7 +167,6 @@ static int print_cache_stats(outbuffer_t* ob, int verbose) {
 vm::Value f_cache_stats(vm::EfunArgs&) {
   outbuffer_t ob;
 
-  outbuf_zero(&ob);
   print_cache_stats(&ob, 1);
   return outbuf_value(&ob);
 }
@@ -290,7 +289,7 @@ vm::Value f_call_stack(vm::EfunArgs&, LPC_INT which) {
       for (i = 0; i < n; i++) {
         ret->item[i].type = T_STRING;
         const program_t* fprog = (i ? (csp - i + 1)->prog : current_prog);
-        if (((csp - i)->framekind & FRAME_MASK) == FRAME_FUNCTION && fprog != nullptr) {
+        if (frame_kind((csp - i)->framekind) == FRAME_FUNCTION && fprog != nullptr) {
           int const index = (csp - i)->fr.table_index;
           function_t* cfp = &fprog->function_table[index];
 
@@ -300,7 +299,7 @@ vm::Value f_call_stack(vm::EfunArgs&, LPC_INT which) {
         } else {
           ret->item[i].subtype = STRING_CONSTANT;
           ret->item[i].u.string =
-              (((csp - i)->framekind & FRAME_MASK) == FRAME_CATCH) ? "CATCH" : "<function>";
+              (frame_kind((csp - i)->framekind) == FRAME_CATCH) ? "CATCH" : "<function>";
         }
       }
       break;
@@ -845,7 +844,6 @@ vm::Value f_lower_case(vm::EfunArgs& f, vm::StringArg arg) {
 vm::Value f_malloc_status(vm::EfunArgs&) {
   outbuffer_t ob;
 
-  outbuf_zero(&ob);
   outbuf_add(&ob, "Using system malloc");
 #ifdef DEBUGMALLOC
   outbuf_add(&ob, ", wrapped with debugmalloc");
@@ -1394,7 +1392,6 @@ vm::Value f_mud_status(vm::EfunArgs&, LPC_INT verbose_arg) {
   int verbose = 0;
   outbuffer_t ob;
 
-  outbuf_zero(&ob);
   verbose = verbose_arg;
 
   if (verbose) {
@@ -3062,7 +3059,6 @@ vm::Value f_write_file(vm::EfunArgs&, vm::StringArg file, vm::StringArg str, LPC
 vm::Value f_dump_file_descriptors(vm::EfunArgs&) {
   outbuffer_t out;
 
-  outbuf_zero(&out);
   outbuf_add(&out, "ERROR: dump_file_descriptors is no longer supported.");
   return outbuf_value(&out);
 }
@@ -3232,7 +3228,7 @@ void f_defer(vm::EfunArgs& f, funptr_t*) {
   newlist->func = f.take(0).release();
   /* push_object()'s rule: a destructed command_giver reads as undefined. */
   newlist->tp = command_giver ? const0u : const0;
-  if (command_giver && !(command_giver->flags & (O_DESTRUCTED | O_BEING_DESTRUCTED))) {
+  if (command_giver && !(command_giver->flags & O_DESTRUCTED)) {
     newlist->tp.type = T_OBJECT;
     newlist->tp.u.ob = command_giver;
     add_ref(command_giver, "defer");

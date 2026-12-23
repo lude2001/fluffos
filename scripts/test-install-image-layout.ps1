@@ -9,6 +9,7 @@ $root = (Resolve-Path -LiteralPath $InstallImageDir -ErrorAction Stop).Path
 $requiredPaths = @(
     "bin/lpcprj.exe",
     "bin/lpccp.exe",
+    "bin/lpcdbg.exe",
     "libexec/fluffos/driver.exe",
     "share/fluffos/include",
     "share/fluffos/std",

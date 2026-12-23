@@ -14,6 +14,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#include "thirdparty/scope_guard/scope_guard.hpp"
+#endif
 
 #include "tracing.h"
 
@@ -58,7 +63,7 @@ Event::Event(std::string_view name, EventCategory category, const char* phase,
       category(category),
       phase(phase),
       name(name),
-      args(args) {}
+      args(std::move(args)) {}
 
 class TraceWriter {
  public:
@@ -108,17 +113,32 @@ void TraceWriter::report_finished_dumps() {
 }
 
 TraceWriter::~TraceWriter() {
-  std::lock_guard<std::mutex> const lock(lock_);
-  if (buffer_ && !buffer_->empty()) {
-    debug_message("Uncollected profiling events: %ld.\n", buffer_->size());
-  }
-  for (auto& t : dump_threads_) {
-    if (t.joinable()) {
-      t.join();
+  std::vector<std::thread> threads;
+  try {
+    std::lock_guard<std::mutex> const lock(lock_);
+    if (buffer_ && !buffer_->empty()) {
+      debug_message("Uncollected profiling events: %ld.\n", buffer_->size());
     }
+    threads.swap(dump_threads_);
+  } catch (...) {
   }
-  dump_threads_.clear();
-  report_finished_dumps();
+  auto join_all = [](std::vector<std::thread>& vec) {
+    for (auto& t : vec) {
+      try {
+        if (t.joinable()) {
+          t.join();
+        }
+      } catch (...) {
+      }
+    }
+    vec.clear();
+  };
+  join_all(threads);
+  join_all(dump_threads_);
+  try {
+    report_finished_dumps();
+  } catch (...) {
+  }
 }
 
 void TraceWriter::flush(const std::string& filename) {
@@ -200,6 +220,14 @@ void TraceWriter::flush(const std::string& filename) {
   dump();
   report_finished_dumps();
 #else
+#ifdef __linux__
+  sigset_t sig_mask;
+  sigset_t old_sig_mask;
+  sigemptyset(&sig_mask);
+  sigaddset(&sig_mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &sig_mask, &old_sig_mask);
+  DEFER { pthread_sigmask(SIG_SETMASK, &old_sig_mask, nullptr); };
+#endif
   this->dump_threads_.emplace_back(std::move(dump));
 #endif
 }
@@ -292,8 +320,11 @@ ScopedTracerInner::ScopedTracerInner(const std::string& name, const EventCategor
 ScopedTracerInner::~ScopedTracerInner() {
   if (!this->event) return;
 
-  this->event->duration = Tracer::timestamp() - this->event->timestamp;
-  if (this->event->duration >= time_limit_usec) {
-    Tracer::log(std::move(*this->event));
+  try {
+    this->event->duration = Tracer::timestamp() - this->event->timestamp;
+    if (this->event->duration >= time_limit_usec) {
+      Tracer::log(std::move(*this->event));
+    }
+  } catch (...) {
   }
 }

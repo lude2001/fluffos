@@ -45,12 +45,16 @@ New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 $driverPath = Join-Path $resolvedDistDir "driver.exe"
 $lpcprjPath = Join-Path $resolvedDistDir "lpcprj.exe"
 $lpccpPath = Join-Path $resolvedDistDir "lpccp.exe"
+$lpcdbgPath = Join-Path $resolvedDistDir "lpcdbg.exe"
 
 if (-not (Test-Path -LiteralPath $driverPath)) {
     throw "Missing driver.exe at $driverPath"
 }
 if (-not (Test-Path -LiteralPath $lpccpPath)) {
     throw "Missing lpccp.exe at $lpccpPath"
+}
+if (-not (Test-Path -LiteralPath $lpcdbgPath)) {
+    throw "Missing lpcdbg.exe at $lpcdbgPath"
 }
 
 Copy-Item -Force $driverPath (Join-Path $libexecDir "driver.exe")
@@ -60,6 +64,7 @@ if (Test-Path -LiteralPath $lpcprjPath) {
     Copy-Item -Force $driverPath (Join-Path $binDir "lpcprj.exe")
 }
 Copy-Item -Force $lpccpPath (Join-Path $binDir "lpccp.exe")
+Copy-Item -Force $lpcdbgPath (Join-Path $binDir "lpcdbg.exe")
 
 $runtimeDlls = Get-ChildItem -LiteralPath $resolvedDistDir -Filter *.dll -File
 foreach ($dll in $runtimeDlls) {
