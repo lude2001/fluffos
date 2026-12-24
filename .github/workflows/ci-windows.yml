@@ -79,7 +79,7 @@ jobs:
           ./scripts/test-local-debug.ps1 -InstallImage build/local-test
 
       - name: Run Unit Tests
-        run: cd build && ctest --output-on-failure -LE testsuite
+        run: cd build && ctest --timeout 120 --output-on-failure -LE testsuite
 
       - name: Run LPC Testsuite
         run: cd build && ctest --output-on-failure -L testsuite
