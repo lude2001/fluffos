@@ -1,7 +1,8 @@
 param([Parameter(Mandatory=$true)][string]$InstallImage)
 $ErrorActionPreference = 'Stop'
 $previous = $env:LOCALAPPDATA
-$base = Join-Path ([IO.Path]::GetTempPath()) ('fluffos-debug-' + [guid]::NewGuid().ToString('N'))
+$temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+$base = Join-Path $temp ('fluffos-debug-' + [guid]::NewGuid().ToString('N'))
 $root = Join-Path $base 'suite'
 $dir = Join-Path $base 'FluffOS/local-debug'
 $runner = (Resolve-Path "$InstallImage/bin/lpcprj.exe").Path
@@ -37,12 +38,17 @@ try {
         if ($child.HasExited) { throw 'Launcher exited before registration' }
         Start-Sleep -Milliseconds 100
     }
-    Start-Sleep -Milliseconds 500
-    if ($child.HasExited) {
-        Get-Content "$base/out","$base/err" -Tail 10 | Where-Object {$_ -notmatch 'password|token'}
-        throw "Driver exited: $($child.ExitCode)"
-    }
     $grant = (Get-Content "$dir/grant.json" -Raw|ConvertFrom-Json).instances.dev
+    # Registration happens at CreateProcess, before the VM and compiler are ready.
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    do {
+        Start-Sleep -Milliseconds 250
+        if ($child.HasExited -or [DateTime]::UtcNow -gt $deadline) {
+            Get-Content "$base/out","$base/err" -Tail 15 | Where-Object {$_ -notmatch 'password|token'}
+            throw 'VM did not finish initializing'
+        }
+    } until ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+        Where-Object { $_.Port -eq $dap -and $_.Address.Equals([Net.IPAddress]::Loopback) })
     $driver = Get-Process -Id $grant.pid
     if ($driver.Path -ne $grant.driver) { throw "Image mismatch: $($driver.Path) versus $($grant.driver)" }
     if ($driver.StartTime.ToFileTimeUtc().ToString() -ne $grant.started) { throw 'Incorrect driver start time' }
@@ -53,8 +59,11 @@ try {
     & $runner $config 2>&1 | Out-Null
     if (!$LASTEXITCODE -or !(Test-Path $grant.config)) { throw 'Second launch replaced active credentials' }
     [IO.File]::WriteAllText("$root/single/local_probe.c","int value() { return 7; }")
-    & $client --compile-only $config /single/local_probe.c | Out-Null
-    if ($LASTEXITCODE) { throw 'Original config no longer reaches compile service' }
+    $reply = & $client --compile-only $config /single/local_probe.c
+    if ($LASTEXITCODE) {
+        Get-Content "$base/out","$base/err" -Tail 12 | Where-Object {$_ -notmatch 'password|token'}
+        throw "Compile request failed ($LASTEXITCODE): $reply"
+    }
     $driver.Kill()
     if (!$child.WaitForExit(10000) -or (Test-Path "$dir/grant.json") -or (Test-Path $grant.config)) { throw 'Session cleanup failed' }
     Write-Output 'Local debug registration, routing and cleanup passed'
@@ -63,7 +72,7 @@ try {
     if ($debugPort) { $debugPort.Stop() }
     $env:LOCALAPPDATA = $previous
     if ($child -and !$child.HasExited) { $child.Kill($true); $child.WaitForExit() }
-    if ((Split-Path $base -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and (Split-Path $base -Leaf) -match '^fluffos-debug-[a-f0-9]{32}$') {
+    if ((Split-Path $base -Parent) -eq $temp.TrimEnd('\') -and (Split-Path $base -Leaf) -match '^fluffos-debug-[a-f0-9]{32}$') {
         Remove-Item -LiteralPath $base -Recurse -Force
     }
 }
