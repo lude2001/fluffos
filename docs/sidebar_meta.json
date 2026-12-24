@@ -55,6 +55,10 @@
     "label": "Function Pointers",
     "description": "Create, bind, defer and evaluate function pointers."
   },
+  "efun/hooks": {
+    "label": "Hooks",
+    "description": "Join-point attachments: intercept call_other misses and object lifecycle events."
+  },
   "efun/general": {
     "label": "General",
     "description": "Miscellaneous efuns: vector and matrix math, compression, type predicates, save/restore and generic collection helpers."
@@ -185,7 +189,10 @@
       "socket_efuns",
       "tls",
       "websocket",
-      "tracing"
+      "async",
+      "hooks",
+      "tracing",
+      "debugger"
     ],
     "labels": {
       "lpc": "The LPC Language",
@@ -201,7 +208,10 @@
       "socket_efuns": "Socket Efuns",
       "tls": "TLS",
       "websocket": "WebSocket",
-      "tracing": "Tracing"
+      "async": "Async and Promises",
+      "hooks": "Hooks",
+      "tracing": "Tracing",
+      "debugger": "LPC Debugger"
     }
   },
   "driver": {
@@ -234,6 +244,8 @@
     "order": [
       "driver",
       "lpcc",
+      "lpcshell",
+      "lpcdbg",
       "symbol",
       "o2json",
       "json2o",
@@ -243,6 +255,8 @@
     "labels": {
       "driver": "driver — the game server",
       "lpcc": "lpcc — LPC compiler",
+      "lpcshell": "lpcshell — interactive LPC shell",
+      "lpcdbg": "lpcdbg — interactive LPC debugger",
       "symbol": "symbol — LPC inspector",
       "o2json": "o2json — save file to JSON",
       "json2o": "json2o — JSON to save file",

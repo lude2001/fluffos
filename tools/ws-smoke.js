@@ -61,8 +61,19 @@
 //     clears. Chromium speaks h1+pmd, Firefox h2+pmd; a test matrix
 //     without pmd has shipped "works in the test client, dies in the
 //     browser" bugs twice before (see src/www/AGENTS.md)
+//   * the X-Real-IP header (ws_common.cc): a parseable address becomes the
+//     user's address, and an unparseable one refuses the connection. It
+//     used to complete the handshake with no session behind it -- no user,
+//     no output buffer -- and the writeable callback lws issues after
+//     answering a client PING dereferenced that missing buffer, so one
+//     header plus one PING killed the driver before any login
 //   * a TLS (`wss`) telnet connection: banner, then the same forced
-//     backpressure through the TLS partial-write path
+//     backpressure through the TLS partial-write path, then a real
+//     cert swap: overwrite the on-disk cert/key with a newly generated
+//     pair, sys_reload_tls() on the live wss port, and assert the next
+//     handshake presents the NEW fingerprint (issue #1395 -- the efun
+//     used to refuse websocket ports; reloading the same files is not
+//     enough to prove the vhost SSL_CTX was replaced)
 //
 // No npm dependencies: the websocket client (handshake + framing) is
 // implemented on net/tls sockets below. Exit code 0 = all checks passed.
@@ -76,7 +87,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const http = require('http');
-const { spawn } = require('child_process');
+const os = require('os');
+const { spawn, spawnSync, execFileSync } = require('child_process');
 
 const repoRoot = path.resolve(__dirname, '..');
 const driverPath = path.resolve(process.argv[2] || path.join(repoRoot, 'build/src/driver'));
@@ -93,11 +105,59 @@ const TelnetClient = eval(
 function wsPorts() {
   const conf = fs.readFileSync(path.join(suiteDir, configRel), 'utf8');
   const ports = [];
-  for (const m of conf.matchAll(/^external_port_\d+\s*:\s*websocket\s+(\d+)/gm)) {
-    ports.push(parseInt(m[1], 10));
+  let tlsIndex = 0;
+  let tlsPort;
+  for (const m of conf.matchAll(/^external_port_(\d+)\s*:\s*websocket\s+(\d+)/gm)) {
+    const index = parseInt(m[1], 10);
+    const port = parseInt(m[2], 10);
+    ports.push(port);
+    if (new RegExp('^external_port_' + index + '_tls\\s*:', 'm').test(conf)) {
+      tlsIndex = index;
+      tlsPort = port;
+    }
   }
   if (ports.length < 1) throw new Error('no websocket ports in ' + configRel);
-  return { plain: ports[0], tlsPort: ports[1] };  // config.test: 4001, 4002 (TLS)
+  return { plain: ports[0], tlsPort, tlsIndex };  // config.test: 4001, 4002 (TLS, index 3)
+}
+
+function tlsFilePaths() {
+  const conf = fs.readFileSync(path.join(suiteDir, configRel), 'utf8');
+  const m = conf.match(/^external_port_\d+_tls\s*:\s*cert=(\S+)\s+key=(\S+)/m);
+  if (!m) throw new Error('no external_port_N_tls cert=/key= in ' + configRel);
+  return {
+    cert: path.resolve(suiteDir, m[1]),
+    key: path.resolve(suiteDir, m[2]),
+  };
+}
+
+function opensslPeerCert(port) {
+  const sclient = spawnSync('openssl', [
+    's_client', '-connect', `127.0.0.1:${port}`,
+  ], { input: '', encoding: 'utf8', maxBuffer: 1024 * 1024 });
+  const x509 = spawnSync('openssl', [
+    'x509', '-noout', '-subject', '-fingerprint', '-sha256',
+  ], { input: sclient.stdout, encoding: 'utf8' });
+  if (x509.status !== 0 || !x509.stdout.trim()) {
+    throw new Error(
+      'openssl could not read the peer cert on port ' + port + ': ' +
+      ((x509.stderr || sclient.stderr || '').toString().slice(-400)));
+  }
+  return x509.stdout.trim();
+}
+
+function writeFreshSelfSigned(certPath, keyPath) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fluffos-ws-cert-'));
+  const newCert = path.join(tmp, 'cert.pem');
+  const newKey = path.join(tmp, 'key.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-sha256',
+    '-keyout', newKey, '-out', newCert,
+    '-days', '2', '-nodes',
+    '-subj', '/CN=fluffos-ws-reload-1395',
+  ], { stdio: 'pipe' });
+  fs.copyFileSync(newCert, certPath);
+  fs.copyFileSync(newKey, keyPath);
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 // A deterministic multi-window burst: 5000 'x' bytes (more than two
@@ -130,7 +190,7 @@ const CLOSE_TIMEOUT_BURST_CMD =
 // ---- tiny websocket client (RFC6455 client side, no deps) ---------------
 
 class WSClient {
-  constructor(socket, host, port, subprotocol, offerPmd) {
+  constructor(socket, host, port, subprotocol, offerPmd, extraHeaders) {
     this.sock = socket;
     this.buf = Buffer.alloc(0);
     // Frames can arrive (and be parsed) before the caller has a chance to
@@ -168,6 +228,7 @@ class WSClient {
       `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\n` +
       `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ${subprotocol}\r\n` +
       (offerPmd ? 'Sec-WebSocket-Extensions: permessage-deflate\r\n' : '') +
+      (extraHeaders || '') +
       '\r\n');
     socket.on('data', (d) => this.feed(d));
     socket.on('close', () => this.onClose());
@@ -277,16 +338,28 @@ class WSClient {
   close() { try { this.sock.destroy(); } catch (_) {} }
 }
 
-function connectWS(port, subprotocol, useTls, offerPmd) {
+function connectWS(port, subprotocol, useTls, offerPmd, extraHeaders) {
   return new Promise((resolve, reject) => {
     const to = setTimeout(() => reject(new Error('ws connect timeout')), 15000);
     const sock = useTls
-      ? tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, onUp)
+      ? tls.connect({
+          port,
+          host: '127.0.0.1',
+          rejectUnauthorized: false,
+          // Session resume reuses the previous peer cert and hides a
+          // live SSL_CTX rotation. Disable the client cache so the
+          // post-reload handshake must present whatever is on the CTX.
+          maxCachedSessions: 0,
+        }, onUp)
       : net.connect(port, '127.0.0.1', onUp);
     sock.on('error', (e) => { clearTimeout(to); reject(e); });
     let ws;
     function onUp() {
-      ws = new WSClient(sock, '127.0.0.1', port, subprotocol, offerPmd);
+      ws = new WSClient(sock, '127.0.0.1', port, subprotocol, offerPmd, extraHeaders);
+      if (useTls) {
+        const cert = sock.getPeerCertificate();
+        ws.peerFingerprint = cert && (cert.fingerprint256 || cert.fingerprint);
+      }
       const poll = setInterval(() => {
         if (ws.established) {
           clearInterval(poll); clearTimeout(to);
@@ -343,7 +416,7 @@ function telnetSession(ws) {
 // ---- the test -----------------------------------------------------------
 
 async function main() {
-  const { plain, tlsPort } = wsPorts();
+  const { plain, tlsPort, tlsIndex } = wsPorts();
 
   if (!fs.existsSync(driverPath)) {
     console.error('driver not found: ' + driverPath);
@@ -493,6 +566,24 @@ async function main() {
         await waitFor(() => se.text.length > 50, 15000));
   wsE.close();
 
+  // A trailing marker alone misses a dropped middle window on Windows.
+  // Each 2048-byte window of base64 noise exceeds the 1024-byte PMD buffer.
+  const compressed = await connectWS(plain, 'telnet', false, true);
+  const probe = 'data/ws-burst-' + crypto.randomBytes(8).toString('hex') + '.txt';
+  const noise = crypto.randomBytes(6100).toString('base64');
+  fs.writeFileSync(path.join(suiteDir, probe), noise, { flag: 'wx' });
+  try {
+    const session = telnetSession(compressed);
+    await waitFor(() => session.text.length > 50, 15000);
+    session.sendText(`eval write(read_file("/${probe}")+"|BURST-"+"END|"); return 1\r\n`);
+    await waitFor(() => session.text.includes('|BURST-END|'), 15000);
+    check('pmd: consecutive compressed windows arrive byte-for-byte',
+          compressed.pmdActive && session.text.includes(noise + '|BURST-END|'));
+  } finally {
+    compressed.close();
+    fs.unlinkSync(path.join(suiteDir, probe));
+  }
+
   // 6. ascii subprotocol: same big burst through ws_ascii.cc's drain loop.
   //    ws_ascii.cc rejects binary frames outright (return -1 on
   //    lws_frame_is_binary(), closing the connection) -- send TEXT frames.
@@ -590,6 +681,41 @@ async function main() {
         pmdNegotiated && pmdFailures.length === 0,
         pmdFailures.length ? pmdFailures.join(' | ') : `${pmdSizes.length} burst sizes clean`);
 
+  // 6c. X-Real-IP: a parseable address becomes the user's address; an
+  //     unparseable one must refuse the connection. The handler used to
+  //     `return false` there -- 0, which lws reads as "keep it" -- leaving a
+  //     completed handshake with no user and no output buffer behind it, and
+  //     the writeable callback lws issues after answering a client PING then
+  //     dereferenced that missing buffer and killed the driver.
+  const wsIp = await connectWS(plain, 'ascii', false, false, 'X-Real-IP: 203.0.113.7\r\n');
+  let ipText = '';
+  wsIp.onFrame = (payload) => { ipText += payload.toString('utf8'); };
+  await waitFor(() => ipText.length > 50, 15000);
+  wsIp.sendText('eval write("|IP:" + query_ip_number(this_player()) + "|"); return 0\n');
+  check('X-Real-IP: a valid address becomes the user\'s address',
+        await waitFor(() => ipText.includes('|IP:203.0.113.7|'), 15000));
+  wsIp.close();
+
+  const wsBadIp = await connectWS(plain, 'ascii', false, false, 'X-Real-IP: not-an-ip\r\n');
+  const badIpRefused = await waitFor(() => wsBadIp.sock.destroyed, 5000);
+  // Only a driver that kept the connection gets this PING -- the frame that
+  // used to crash it.
+  if (!badIpRefused) wsBadIp.sendFrame(0x9, Buffer.alloc(0));
+  check('X-Real-IP: an unparseable address refuses the connection', badIpRefused);
+  await sleep(500);
+  wsBadIp.close();
+  let afterBadIpText = '';
+  try {
+    const wsAfter = await connectWS(plain, 'ascii', false);
+    wsAfter.onFrame = (payload) => { afterBadIpText += payload.toString('utf8'); };
+    await waitFor(() => afterBadIpText.length > 50, 15000);
+    wsAfter.close();
+  } catch (_) {
+    // connection refused: the driver is gone
+  }
+  check('X-Real-IP: driver still serves after the refused connection',
+        afterBadIpText.length > 50);
+
   // 7. TLS websocket: banner, then forced backpressure through the TLS
   //    write path (SSL partial writes retry differently --
   //    LWS_SSL_CAPABLE_MORE_SERVICE -- than plain sockets, so exercise the
@@ -607,6 +733,64 @@ async function main() {
     const gotTlsBp = await waitFor(() => st.text.includes('|END|'), 20000);
     check('wss: recovers from genuine backpressure',
           gotTlsBp && st.text.length > 4700000, st.text.length + ' chars');
+    const fpBefore = wsT.peerFingerprint;
+    check('wss: first handshake presents a peer certificate', !!fpBefore, fpBefore || 'none');
+    let opensslBefore;
+    try {
+      opensslBefore = opensslPeerCert(tlsPort);
+    } catch (e) {
+      check('wss: openssl s_client reads the boot certificate', false, e.message);
+    }
+    if (opensslBefore) {
+      check('wss: openssl s_client reads the boot certificate', true, opensslBefore);
+    }
+
+    // Issue #1395: prove new handshakes present the on-disk cert, not just
+    // that sys_reload_tls() returns. Overwrite the cert/key with a newly
+    // generated pair, reload, keep the existing session, and require a
+    // fresh client (Node and openssl s_client) to see a different cert.
+    const tlsFiles = tlsFilePaths();
+    const origCert = fs.readFileSync(tlsFiles.cert);
+    const origKey = fs.readFileSync(tlsFiles.key);
+    let wsT2;
+    try {
+      writeFreshSelfSigned(tlsFiles.cert, tlsFiles.key);
+      st.text = '';
+      st.sendText(
+        `eval sys_reload_tls(${tlsIndex}); write("|TLS-RELOAD|"); return 0\r\n`);
+      const gotReload = await waitFor(() => st.text.includes('|TLS-RELOAD|'), 15000);
+      check('wss: sys_reload_tls() reloads after the cert files change',
+            gotReload && driverLog.includes('Reloading TLS config for port ' + tlsPort),
+            gotReload ? 'reload marker; log ' + (driverLog.includes('Reloading TLS config for port ' + tlsPort) ? 'ok' : 'missing')
+                      : st.text.slice(-200));
+      st.text = '';
+      st.sendText('eval write("|STILL-ALIVE|"); return 0\r\n');
+      check('wss: existing session survives the cert reload',
+            await waitFor(() => st.text.includes('|STILL-ALIVE|'), 15000));
+      wsT2 = await connectWS(tlsPort, 'telnet', true);
+      const st2 = telnetSession(wsT2);
+      const fpAfter = wsT2.peerFingerprint;
+      check('wss: new client is presented the replacement certificate',
+            !!fpAfter && fpAfter !== fpBefore,
+            fpAfter ? `before ${fpBefore} after ${fpAfter}` : 'no peer cert');
+      let opensslAfter;
+      try {
+        opensslAfter = opensslPeerCert(tlsPort);
+      } catch (e) {
+        check('wss: openssl s_client sees the replacement certificate', false, e.message);
+      }
+      if (opensslAfter) {
+        check('wss: openssl s_client sees the replacement certificate',
+              opensslAfter !== opensslBefore,
+              `before ${opensslBefore} after ${opensslAfter}`);
+      }
+      check('wss: new client reaches the banner after the cert swap',
+            await waitFor(() => st2.text.length > 50, 15000));
+    } finally {
+      fs.writeFileSync(tlsFiles.cert, origCert);
+      fs.writeFileSync(tlsFiles.key, origKey);
+      if (wsT2) wsT2.close();
+    }
     wsT.close();
   }
 
@@ -619,7 +803,7 @@ async function main() {
 const watchdog = setTimeout(() => {
   console.error('ws-smoke: global timeout');
   process.exit(2);
-}, 180000);
+}, 240000);
 watchdog.unref();
 
 main().catch((e) => {

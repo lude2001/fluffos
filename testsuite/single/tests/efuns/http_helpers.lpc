@@ -2,6 +2,7 @@ void do_tests() {
   mapping query;
   mapping form;
   string response;
+  function decode = (: efun::url_decode :);
 
   ASSERT_EQ("/adm/foo bar", url_decode("%2Fadm%2Ffoo+bar"));
   ASSERT_EQ("%2Fadm%2Ffoo%20bar", url_encode("/adm/foo bar"));
@@ -25,7 +26,7 @@ void do_tests() {
 
   ASSERT(strsrch(response, "HTTP/1.1 200 OK\r\n") == 0);
   ASSERT(strsrch(response, "content-type: text/plain; charset=UTF-8\r\n") != -1 ||
-         strsrch(response, "Content-Type: text/plain; charset=UTF-8\r\n") != -1);
+    strsrch(response, "Content-Type: text/plain; charset=UTF-8\r\n") != -1);
   ASSERT(strsrch(lower_case(response), "connection: close\r\n") != -1);
   ASSERT(strsrch(lower_case(response), "content-length: 6\r\n") != -1);
   ASSERT(strsrch(response, "\r\n\r\n你好") != -1);
@@ -35,4 +36,12 @@ void do_tests() {
     "connection": "keep-alive",
   ]), "ok");
   ASSERT(strsrch(lower_case(response), "connection: keep-alive\r\n") != -1);
+
+  ASSERT(catch(evaluate(decode, 1)));
+  ASSERT_EQ("/ok", evaluate(decode, "%2Fok"));
+  ASSERT(catch(http_parser_feed("invalid handle", "")));
+  ASSERT(catch(http_parser_close(({}))));
+  ASSERT(catch(http_response_parser_feed(([]), "")));
+  ASSERT(catch(http_response_parser_close("invalid handle")));
+  ASSERT_EQ(([ "ok": "1" ]), http_decode_query("ok=1"));
 }

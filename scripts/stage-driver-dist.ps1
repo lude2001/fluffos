@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$DistDir,
     [Parameter(Mandatory = $true)]
-    [string]$Msys2Root
+    [string]$Msys2Root,
+    [ValidateSet("mingw64","ucrt64")][string]$Prefix = "mingw64"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +45,8 @@ function Sync-Directory {
 $driverPath = Join-Path $BuildDir "src\driver.exe"
 $lpcprjPath = Join-Path $BuildDir "src\lpcprj.exe"
 $lpccpPath = Join-Path $BuildDir "src\lpccp.exe"
-$msysBinDir = Join-Path $Msys2Root "mingw64\bin"
+$lpcdbgPath = Join-Path $BuildDir "src\lpcdbg.exe"
+$msysBinDir = Join-Path $Msys2Root "$Prefix\bin"
 $objdumpPath = Join-Path $msysBinDir "objdump.exe"
 
 if (-not (Test-Path $driverPath)) {
@@ -52,6 +54,9 @@ if (-not (Test-Path $driverPath)) {
 }
 if (-not (Test-Path $lpccpPath)) {
     throw "Missing lpccp.exe at $lpccpPath"
+}
+if (-not (Test-Path $lpcdbgPath)) {
+    throw "Missing lpcdbg.exe at $lpcdbgPath"
 }
 if (-not (Test-Path $objdumpPath)) {
     throw "Missing objdump.exe at $objdumpPath"
@@ -63,6 +68,7 @@ if (Test-Path -LiteralPath $lpcprjPath) {
     Copy-Item -Force $lpcprjPath (Join-Path $DistDir "lpcprj.exe")
 }
 Copy-Item -Force $lpccpPath (Join-Path $DistDir "lpccp.exe")
+Copy-Item -Force $lpcdbgPath (Join-Path $DistDir "lpcdbg.exe")
 
 $systemDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 @(
@@ -85,6 +91,7 @@ $queued = [System.Collections.Generic.HashSet[string]]::new([System.StringCompar
 $queue = [System.Collections.Generic.Queue[string]]::new()
 $queue.Enqueue((Join-Path $DistDir "driver.exe"))
 $queue.Enqueue((Join-Path $DistDir "lpccp.exe"))
+$queue.Enqueue((Join-Path $DistDir "lpcdbg.exe"))
 
 while ($queue.Count -gt 0) {
     $current = $queue.Dequeue()

@@ -28,18 +28,22 @@ jobs:
       - name: Setup MSYS2
         uses: msys2/setup-msys2@v2
         with:
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-pcre
-            mingw-w64-x86_64-icu
-            mingw-w64-x86_64-sqlite3
-            mingw-w64-x86_64-jemalloc
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-gtest
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-pcre2
+            mingw-w64-ucrt-x86_64-libffi
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-icu
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-jemalloc
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-gtest
             bison
+            flex
             make
 
       - name: Checkout
@@ -61,8 +65,21 @@ jobs:
       - name: Build
         run: cd build && make -j$(nproc) install
 
+      - name: Stage local debugger test image
+        run: |
+          mkdir -p build/local-test/{bin,libexec/fluffos}
+          cp build/src/{lpccp,lpcprj}.exe build/local-test/bin/
+          cp build/src/driver.exe build/local-test/libexec/fluffos/
+          echo "FLUFFOS_TEST_BIN=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
+
+      - name: Verify local debugger launch and compiler routing
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:FLUFFOS_TEST_BIN;$env:PATH"
+          ./scripts/test-local-debug.ps1 -InstallImage build/local-test
+
       - name: Run Unit Tests
-        run: cd build && ctest --output-on-failure -LE testsuite
+        run: cd build && ctest --timeout 120 --output-on-failure -LE testsuite
 
       - name: Run LPC Testsuite
         run: cd build && ctest --output-on-failure -L testsuite

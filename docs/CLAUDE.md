@@ -168,6 +168,8 @@ Command-line tools included with FluffOS.
 **Tools to Document:**
 - `driver` - Main server executable
 - `lpcc` - LPC compiler
+- `lpcshell` - Interactive LPC shell
+- `lpcdbg` - Interactive LPC debugger
 - `symbol` - Symbol/object loader
 - `portbind` - Privileged port binding utility
 - `o2json` / `json2o` - Object serialization tools
@@ -200,7 +202,7 @@ Brief description.
     ```
 
 ## See Also
-    - [related_tool](related.md)
+    - [related_tool](/cli/related_tool)
 ```
 
 ### 4. Driver Documentation (`/docs/driver/`)
@@ -243,10 +245,17 @@ stale.
 Root-level documentation about building and deploying FluffOS.
 
 **Key Files:**
+- `start.md` - Human onboarding: pick a mudlib, build, boot that lib
+- `lpc/dev-environment.md` - Editor plugin, docs-site LPC highlighter, formatter
+- `llm.md` - LLM contract (`/llm`): **ask which mudlib** before cloning; do not default to `testsuite/`
+- `mudlib-agents.md` - Template `AGENTS.md` to copy into the chosen mudlib
+- `ecosystem.md` - Map of every public `fluffos/*` repository
 - `build.mdx` - Comprehensive build guide for all platforms (MDX, per-platform tabs)
-- `build_v2017.md` - Legacy build instructions
 - `index.mdx` - Main documentation landing page (MDX, card grid)
-- `bug.md` - Bug reporting guidelines
+- `bug.md` - Troubleshooting and bug reporting
+- `license.md` - License (full text; do not dump it on the homepage)
+- `static/llms.txt` - Machine-readable site map at `/llms.txt`
+- Legacy v2017 build notes live in `archive/` (not published)
 
 ### 6. Concepts Documentation (`/docs/concepts/`)
 
@@ -375,7 +384,7 @@ title: category / name
 **Cross-References:**
 - Apply references: `apply_name(4)`
 - Efun references: `efun_name(3)`
-- Format as: `[name](../path/name.md)` or just `name(3)`
+- Format as: `[name](/efun/category/name)` (root-relative, extension-less; see Markdown Compatibility below) or just `name(3)`
 
 **Code Examples:**
 - Always provide practical examples
@@ -428,7 +437,7 @@ title: category / name
 **Fix:**
 - Use `grep -r "old_name" docs/` to find references
 - Update or remove obsolete references
-- Verify links: `[name](path.md)` format
+- Use root-relative, extension-less links (`[name](/apply/master/name)`); `npm run build` fails on any broken one (`onBrokenLinks: 'throw'`)
 
 ## Testing Documentation Changes
 
@@ -442,7 +451,7 @@ npm run dev
 
 **Check for Broken Links:**
 ```bash
-# Find all markdown links
+# Find leftover .md-file links (should be root-relative and extension-less)
 grep -r "\[.*\](.*\.md)" docs/ --include="*.md"
 
 # Verify referenced files exist
@@ -485,7 +494,7 @@ python3 docs/gen_sidebar.py --check
 
 The documentation is built using **Docusaurus 3** (`@docusaurus/preset-classic`). Key files:
 
-- `docs/docusaurus.config.ts` — site config, navbar, footer, docs plugin path
+- `docs/docusaurus.config.ts` — site config, navbar, footer, docs plugin, mermaid, redirects, sitemap, image zoom, LPC Prism highlighter, `future.faster`
 - `docs/sidebars.ts` — sidebar navigation tree (Docusaurus `SidebarsConfig` format)
 - `docs/src/css/custom.css` — Infima CSS variable overrides
 - `docs/package.json` — npm scripts: `dev`, `build`, `preview`, `clear`
@@ -528,7 +537,7 @@ Sidebar entries use Docusaurus doc IDs (relative file path without extension), n
 
 `.md` files use standard CommonMark (not MDX). However, bare `{...}` in prose text is still parsed as a JSX expression and will fail the SSG build. Escape it as `\{...\}` when it appears outside a fenced code block.
 
-Prefer **extension-less relative links** (`[clone_object](../objects/clone_object)`) over `.md`-file links: a `.md` link on an English page breaks the `zh-CN` locale build whenever the target page has a Chinese translation.
+Prefer **extension-less root-relative links** (`[clone_object](/efun/objects/clone_object)`) over unanchored relative links or `.md`-file links: the site builds with `trailingSlash: true` (matching GitHub Pages directory paths) where unanchored relative links resolve one directory deeper, and `.md` links on an English page break the `zh-CN` locale build whenever the target page has a Chinese translation. Docusaurus automatically prefixes `/...` doc links with `/zh-CN/` in the `zh-CN` build.
 
 ### Chinese Docs (i18n)
 

@@ -14,9 +14,9 @@
 | 本维护版 | [`lude2001/fluffos`](https://github.com/lude2001/fluffos) |
 | 官方文档 | [fluffos.info](https://www.fluffos.info/) |
 
-当前代码已经以官方稳定版 `v2026.0901.0` 重新建立基线。我们只读审查官方版本并按需要主动合入，不会持续镜像官方 `master`。
+本开发分支固定到[官方 master 的 a8267f91](https://github.com/fluffos/fluffos/commit/a8267f9144e0181c948f8883b8981626cf7a2889)，引入 [LPC 调试器](docs/concepts/general/debugger.md)。未配置调试端口时调试器默认关闭。断点会暂停整个驱动，请仅在隔离开发实例上调试。
 
-[官方版本合并跟踪表](docs/superpowers/upstream-merge-tracker.md)记录精确的官方快照、本地保留能力、验证证据和有意不合入的内容；[迁移计划](docs/superpowers/plans/2026-09-15-official-stable-rebase-migration.md)记录本次重建基线及回退边界。
+[官方版本合并跟踪表](docs/superpowers/upstream-merge-tracker.md)记录精确的官方快照和本地保留能力；[十一月迁移报告](docs/superpowers/reports/2026-11-12-v2026.1101.0-local-migration.md)记录本地验证与覆盖边界；[初次迁移计划](docs/superpowers/plans/2026-09-15-official-stable-rebase-migration.md)保留历史重建和回退依据。
 
 ## 本维护版保留的能力
 
@@ -40,7 +40,7 @@ Windows 唯一支持的规范入口是：
 .\build.cmd
 ```
 
-请在安装 MSYS2/MinGW64 后，从仓库根目录运行。所有受支持的 Windows 运行工件只发布到 `build/dist`，包括 `driver.exe`、`lpccp.exe`、`lpcprj.exe`、必需 DLL、头文件、标准 LPC 文件和启动脚本。
+请在安装 MSYS2/MinGW64 后，从仓库根目录运行。所有受支持的 Windows 运行工件只发布到 `build/dist`，包括 `driver.exe`、`lpccp.exe`、`lpcprj.exe`、`lpcdbg.exe`、必需 DLL、头文件、标准 LPC 文件和启动脚本。
 
 `build.cmd` 会启用本地编译服务扩展。自定义 CMake 构建默认不启用，需要时显式指定：
 

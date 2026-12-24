@@ -10,6 +10,7 @@
 
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/lexer.h"
+#include "compiler/internal/lexer_scan.h"
 #include "compiler/internal/lexer_utils.h"
 // grammar_rules.h must precede grammar.autogen.h (decl_t/func_block_t);
 // needed for the token ids and YYSTYPE the #if token evaluator consumes.
@@ -31,168 +32,37 @@ std::string_view trim(std::string_view s) {
   return s.substr(a, b - a + 1);
 }
 
-ScratchString strip_directive_comments(std::string_view s) {
-  ScratchString r;
-  r.reserve(s.size());
+// A directive's captured text, fed to the shared classifier one unit at a
+// time. Every consumed byte lands in `unit` in order, so the caller can
+// take the unit's raw spelling or replace it.
+namespace {
+// Captured text -- an expansion's argument list, a macro body -- classified
+// one unit at a time. peek() never consumes; advance() consumes exactly one
+// byte and records it, so `unit` holds the raw spelling of whatever
+// scan_one_unit() just decided on.
+//
+// This is expansion-time text: no scanner is running over it, which is why
+// these walkers need the classifier rather than the DFA.
+struct CapturedTextSrc {
+  std::string_view s;
   size_t i = 0;
-  while (i < s.size()) {
-    if (s[i] == '"' || s[i] == '\'' || s[i] == '`') {
-      char q = s[i++];
-      r += q;
-      while (i < s.size() && s[i] != q) {
-        if (s[i] == '\\') {
-          r += s[i++];
-        }
-        if (i < s.size()) r += s[i++];
-      }
-      if (i < s.size()) r += s[i++];
-    } else if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '/') {
-      break;  // rest is a comment
-    } else if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '*') {
-      i += 2;
-      while (i + 1 < s.size() && (s[i] != '*' || s[i + 1] != '/')) i++;
-      if (i + 1 < s.size()) i += 2;
-      // A comment is ONE space (C translation phase 3), not nothing:
-      // eliding it entirely would paste the surrounding tokens together
-      // ("1/*x*/2" must stay two tokens, not become "12").
-      r += ' ';
-    } else {
-      r += s[i++];
-    }
+  size_t consumed = 0;
+  ScratchString unit;
+
+  int peek(int k) const {
+    size_t at = i + static_cast<size_t>(k);
+    return at < s.size() ? static_cast<unsigned char>(s[at]) : 0;
   }
-  return r;
-}
-
-// Index of the first '/*' that never closes within `s`, or npos when
-// every block comment in `s` is terminated. Quote/'//' handling mirrors
-// strip_directive_comments() above -- a '/*' inside a string literal or
-// after '//' does not open a comment.
-static size_t open_comment_start(std::string_view s) {
-  size_t i = 0;
-  while (i < s.size()) {
-    if (s[i] == '"' || s[i] == '\'' || s[i] == '`') {
-      char q = s[i++];
-      while (i < s.size() && s[i] != q) {
-        if (s[i] == '\\') i++;
-        if (i < s.size()) i++;
-      }
-      if (i < s.size()) i++;
-    } else if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '/') {
-      return std::string_view::npos;  // '//' runs to the newline that ends the capture
-    } else if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '*') {
-      size_t start = i;
-      i += 2;
-      while (i + 1 < s.size() && (s[i] != '*' || s[i + 1] != '/')) i++;
-      if (i + 1 >= s.size()) return start;  // ran off the capture: still open
-      i += 2;
-    } else {
-      i++;
-    }
+  void advance() {
+    if (i < s.size()) keep(static_cast<unsigned char>(s[i++]));
   }
-  return std::string_view::npos;
-}
-
-bool lpc_lex_complete_directive(const char* text, int len, void* yyscanner, ScratchString* out,
-                                int* pulled_lines) {
-  std::string_view sv(text, len);
-  size_t open = open_comment_start(sv);
-  if (open == std::string_view::npos) return false;
-
-  int kind = lpc_lex_top_buffer_kind();
-  if (kind == LPC_BUF_PLAIN || kind == LPC_BUF_EXPANSION || kind == LPC_BUF_IF_EXPR) return false;
-
-  out->assign(sv.substr(0, open));
-  *out += ' ';
-
-  // Newlines consumed here that do NOT end up in *out (comment-internal
-  // ones and the terminator) get the same bookkeeping the rule's own
-  // terminator consumption does (native yylineno advance inside
-  // lpc_lex_getc() + lpc_lex_newline() for total_lines); kept
-  // continuation newlines are counted from the text later, exactly like
-  // capture-embedded ones.
-  int consumed = 0;
-  bool in_comment = true;
-  bool in_line_comment = false;
-  char in_quote = 0;
-  bool quote_escape = false;
-  int prev = 0;
-  for (;;) {
-    int c = lpc_lex_getc(yyscanner);
-    if (c <= 0) {
-      // Same terminal case as SC_BLOCK_COMMENT's <<EOF>> rule (and
-      // lpc_lex_getc() already continued into parent buffers, matching
-      // its lpc_lex_pop_splice_if_any step).
-      lexerror("End of file in a comment (opened on a preprocessor directive)");
-      break;
-    }
-    if (in_comment) {
-      if (c == '\n') {
-        lpc_lex_newline(yyscanner);
-        consumed++;
-        prev = 0;
-      } else if (prev == '*' && c == '/') {
-        in_comment = false;
-        prev = 0;
-      } else if (prev == '/' && c == '*') {
-        yywarn("/* found in comment.");  // same warning as SC_BLOCK_COMMENT
-        prev = 0;
-      } else {
-        prev = c;
-      }
-      continue;
-    }
-    if (c == '\n') {
-      // A backslash before the newline splices the next physical line
-      // in, matching the capture pattern's (\\\r?\n[^\n]*)* tail (and C,
-      // where splicing precedes comment recognition -- so it applies
-      // inside '//' too).
-      size_t n = out->size();
-      bool spliced = (n >= 1 && (*out)[n - 1] == '\\') ||
-                     (n >= 2 && (*out)[n - 1] == '\r' && (*out)[n - 2] == '\\');
-      if (spliced) {
-        *out += '\n';
-        continue;
-      }
-      lpc_lex_newline(yyscanner);
-      consumed++;
-      break;  // the logical line's terminator
-    }
-    if (in_line_comment) {
-      *out += static_cast<char>(c);
-      continue;
-    }
-    if (in_quote) {
-      *out += static_cast<char>(c);
-      if (quote_escape) {
-        quote_escape = false;
-      } else if (c == '\\') {
-        quote_escape = true;
-      } else if (c == in_quote) {
-        in_quote = 0;
-      }
-      continue;
-    }
-    *out += static_cast<char>(c);
-    if (c == '"' || c == '\'' || c == '`') {
-      in_quote = static_cast<char>(c);
-      quote_escape = false;
-      continue;
-    }
-    size_t n = out->size();
-    if (n >= 2 && (*out)[n - 2] == '/' && (*out)[n - 1] == '*') {
-      out->resize(n - 2);
-      *out += ' ';
-      in_comment = true;
-      prev = 0;
-    } else if (n >= 2 && (*out)[n - 2] == '/' && (*out)[n - 1] == '/') {
-      in_line_comment = true;
-    }
+  void keep(int c) {
+    unit += static_cast<char>(c);
+    consumed++;
   }
-  // The formula in lpc_lex_on_directive() already subtracts the
-  // terminator; report only the newlines beyond it.
-  *pulled_lines = consumed > 0 ? consumed - 1 : 0;
-  return true;
-}
+};
+}  // namespace
+
 
 ScratchString stringize(std::string_view s) {
   ScratchString r("\"");
@@ -210,21 +80,24 @@ ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i) {
   ScratchVector<ScratchString> args;
   ScratchString arg;
   int depth = 0;
-  char inq = 0;
-  while (i < text.size()) {
-    char c = text[i++];
-    if (inq) {
-      if (c == '\\' && i < text.size()) {
-        arg += c;
-        arg += text[i++];
-        continue;
-      }
-      arg += c;
-      if (c == inq) inq = 0;
-    } else if (c == '"' || c == '\'' || c == '`') {
-      inq = c;
-      arg += c;
-    } else if (c == '(') {
+  // Same classifier as every other reader (lexer_scan.h): this walked
+  // quotes by hand too, with the same "'" -- as -- scanning-quote model that
+  // made an apostrophe swallow text everywhere else it appeared.
+  CapturedTextSrc src{text, i};
+  for (;;) {
+    src.unit.clear();
+    lpc_lex::UnitInfo u = lpc_lex::scan_one_unit(src);
+    if (u.unit == lpc_lex::Unit::kEof) break;
+    if (u.unit == lpc_lex::Unit::kBlockComment || u.unit == lpc_lex::Unit::kLineComment) {
+      arg += ' ';
+      continue;
+    }
+    if (u.unit != lpc_lex::Unit::kOrdinary) {
+      arg += src.unit;  // a literal's raw spelling; nothing in it is syntax
+      continue;
+    }
+    char c = u.ch;
+    if (c == '(') {
       depth++;
       arg += c;
     } else if (c == ')') {
@@ -241,6 +114,7 @@ ScratchVector<ScratchString> collect_args(std::string_view text, size_t& i) {
       arg += c;
     }
   }
+  i = src.i;
   return args;
 }
 
@@ -328,13 +202,18 @@ ScratchString substitute(std::string_view body, const std::vector<std::string>& 
     }
 
     if (body[i] == '"' || body[i] == '\'') {
-      char q = body[i++];
-      temp += q;
-      while (i < body.size() && body[i] != q) {
-        if (body[i] == '\\') temp += body[i++];
-        if (i < body.size()) temp += body[i++];
-      }
-      if (i < body.size()) temp += body[i++];
+      // NOT '`': a template's "${...}" holds ordinary code, and macros in
+      // it must still expand (pinned by compiler/template_literal.lpc's
+      // PAIR("x", `n=${PAIR(1, 2)}`)). Argument COLLECTION does treat a
+      // template as one unit -- a ',' in it is not a separator -- but that
+      // is a different question from what may expand inside one.
+      // A literal is copied verbatim, and what counts as one is the shared
+      // classifier's business, not a fourth private copy of the rule: a "'"
+      // that does not close is one apostrophe, not a quote that runs on.
+      CapturedTextSrc lit{body, i};
+      lpc_lex::scan_one_unit(lit);
+      temp += lit.unit;
+      i = lit.i;
       continue;
     }
 
@@ -345,13 +224,18 @@ ScratchString substitute(std::string_view body, const std::vector<std::string>& 
   i = 0;
   while (i < temp.size()) {
     if (temp[i] == '"' || temp[i] == '\'') {
-      char q = temp[i++];
-      result += q;
-      while (i < temp.size() && temp[i] != q) {
-        if (temp[i] == '\\') result += temp[i++];
-        if (i < temp.size()) result += temp[i++];
-      }
-      if (i < temp.size()) result += temp[i++];
+      // NOT '`': a template's "${...}" holds ordinary code, and macros in
+      // it must still expand (pinned by compiler/template_literal.lpc's
+      // PAIR("x", `n=${PAIR(1, 2)}`)). Argument COLLECTION does treat a
+      // template as one unit -- a ',' in it is not a separator -- but that
+      // is a different question from what may expand inside one.
+      // A literal is copied verbatim, and what counts as one is the shared
+      // classifier's business, not a fourth private copy of the rule: a "'"
+      // that does not close is one apostrophe, not a quote that runs on.
+      CapturedTextSrc lit{std::string_view(temp), i};
+      lpc_lex::scan_one_unit(lit);
+      result += lit.unit;
+      i = lit.i;
       continue;
     }
 
@@ -894,25 +778,71 @@ bool pp_is_predefined(std::string_view name) {
   return m != nullptr && m->is_predefined;
 }
 
-bool lpc_lex_emitting() {
-  if (!g_compile.pp_active) return true;
-  for (const auto& cs : g_compile.conds) {
-    if (!cs.emitting) return false;
-  }
-  return true;
+// Open a conditional level in the file currently being read.
+static void pp_cond_open(bool emitting) {
+  g_compile.conds.push_back(
+      {emitting, emitting, false, lpc_lex_include_depth(), compiler_directive_start_line});
 }
 
-// total_lines += for each '\n' embedded in the matched text
-// (backslash-continuation line breaks inside a directive) -- the LINE
-// counter itself advances natively (%option yylineno scans the matched
-// text). Called exactly once per captured line, by lpc_lex_on_directive().
-static void count_directive_newlines(const char* text, int len) {
-  for (int i = 0; i < len; i++) {
-    if (text[i] == '\n') {
-      total_lines++;  // the newline itself is counted natively
-                      // (%option yylineno scans the matched text)
+// The level an #elif/#else/#endif continues, or nullptr (after reporting)
+// when there is none. A level opened by another file -- in practice, the
+// includer's level, continued by an #include'd file (a header's own open
+// levels are dropped when it ends) -- is diagnosed but still continued:
+// skipping it would desync the stack for the rest of the compile.
+static CondState* pp_cond_continue(const char* directive) {
+  if (g_compile.conds.empty()) {
+    lexerror((std::string("unexpected ") + directive).c_str());
+    return nullptr;
+  }
+  CondState& cs = g_compile.conds.back();
+  if (cs.file_depth != lpc_lex_include_depth()) {
+    lexerror((std::string(directive) + " matches a conditional opened in another file").c_str());
+  }
+  return &cs;
+}
+
+void lpc_lex_close_file_conditionals() {
+  int depth = lpc_lex_include_depth();
+  bool unterminated = false;
+  int opened_at = 0;
+  while (!g_compile.conds.empty() && g_compile.conds.back().file_depth >= depth) {
+    opened_at = g_compile.conds.back().line;  // ends at the outermost one
+    g_compile.conds.pop_back();
+    unterminated = true;
+  }
+  if (unterminated) {
+    lexerror(("unterminated conditional directive (missing #endif for the one opened at line " +
+              std::to_string(opened_at) + ")")
+                 .c_str());
+    // An #include only runs while emitting, so the includer emits again --
+    // and must not be left in the dead-branch scan mode those levels set.
+    if (lpc_lex_emitting() && lpc_lex_active_scanner()) {
+      lpc_lex_leave_cond_skip(lpc_lex_active_scanner());
     }
   }
+}
+
+// O(1): a level is only ever made emitting while every level outside it
+// emits (pp_cond_open() and the #elif/#else arms take the outer state into
+// account), and an outer level can only change while it is the innermost one.
+// So the innermost level answers for the whole stack -- no walk per
+// directive, which made deeply nested conditionals quadratic.
+bool lpc_lex_emitting() {
+  if (!g_compile.pp_active) return true;
+  if (g_compile.conds.empty()) return true;
+  // The invariant this O(1) answer rests on: a level emits only if the one
+  // outside it does.
+  DEBUG_CHECK(g_compile.conds.back().emitting && g_compile.conds.size() > 1 &&
+                  !g_compile.conds[g_compile.conds.size() - 2].emitting,
+              "preprocessor: an emitting conditional inside a dead one.\n");
+  return g_compile.conds.back().emitting;
+}
+
+// Whether every level OUTSIDE the innermost one emits: what an #elif/#else
+// on the innermost level decides against.
+static bool pp_outer_emitting() {
+  size_t const n = g_compile.conds.size();
+  return n < 2 || g_compile.conds[n - 2].emitting;
 }
 
 bool lpc_lex_builtin_macro(std::string_view name, ScratchString* out) {
@@ -922,12 +852,18 @@ bool lpc_lex_builtin_macro(std::string_view name, ScratchString* out) {
     *out = buf;
     return true;
   }
+  // __FILE__/__DIR__ name the object being compiled (main_file_name),
+  // not the header currently being scanned. That is the long-standing
+  // MudOS/FluffOS meaning: a shared header that uses __DIR__ builds
+  // paths relative to the including object. __LINE__ stays live so
+  // diagnostics and line-sensitive code still track the scan position.
+  // See #1449 (Flex lexer migration briefly used current_file instead).
   if (name == "__FILE__") {
-    *out = stringize(normalize_filename(current_file));
+    *out = stringize(normalize_filename(main_file_name()));
     return true;
   }
   if (name == "__DIR__") {
-    ScratchString filename = normalize_filename(current_file);
+    ScratchString filename = normalize_filename(main_file_name());
     size_t last_slash = filename.find_last_of('/');
     // normalize_filename() guarantees a leading '/', so there is always
     // at least one slash to keep.
@@ -1067,13 +1003,15 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
     bool pushed = false;
     while (i < t.size() && !pushed) {
       if (t[i] == '"' || t[i] == '\'') {
-        char q = t[i++];
-        result += q;
-        while (i < t.size() && t[i] != q) {
-          if (t[i] == '\\') result += t[i++];
-          if (i < t.size()) result += t[i++];
-        }
-        if (i < t.size()) result += t[i++];
+        // NOT '`': a template's "${...}" holds ordinary code, and macros in
+        // it must still expand (pinned by compiler/template_literal.lpc's
+        // PAIR("x", `n=${PAIR(1, 2)}`)). Argument COLLECTION does treat a
+        // template as one unit -- a ',' in it is not a separator -- but that
+        // is a different question from what may expand inside one.
+        CapturedTextSrc lit{t, i};
+        lpc_lex::scan_one_unit(lit);
+        result += lit.unit;
+        i = lit.i;
         continue;
       }
       if (std::isalpha(static_cast<unsigned char>(t[i])) || t[i] == '_') {
@@ -1144,24 +1082,6 @@ ScratchString lpc_lex_expand_string(std::string_view text) {
   return final_out;
 }
 
-static ScratchString fold_backslash_newlines(std::string_view text) {
-  ScratchString result;
-  result.reserve(text.size());
-  for (size_t i = 0; i < text.size();) {
-    if (text[i] == '\\') {
-      size_t j = i + 1;
-      if (j < text.size() && text[j] == '\r') j++;
-      if (j < text.size() && text[j] == '\n') {
-        i = j + 1;
-        continue;
-      }
-    }
-    result.push_back(text[i]);
-    i++;
-  }
-  return result;
-}
-
 // Applies one already-parsed directive: `dir` is the directive keyword,
 // `rest` its payload (both views into the caller's folded line). This is
 // the single implementation behind lpc_lex_on_directive() -- both scan
@@ -1175,7 +1095,7 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
       // tail otherwise lands in the stored body and -- expansion buffers
       // carry no newline to end it -- comments out the rest of whatever
       // spliced text the macro later expands into (#1240).
-      ScratchString rest_stripped = strip_directive_comments(rest);
+      ScratchString rest_stripped = ScratchString(rest);
       rest = std::string_view(rest_stripped);
       size_t idx = 0;
       while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
@@ -1199,24 +1119,47 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
       if (idx < rest.size() && rest[idx] == '(') {
         m.is_function_like = true;
         idx++;  // skip '('
-        while (idx < rest.size() && rest[idx] != ')') {
-          size_t const before = idx;
+        auto skip_blanks = [&] {
           while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
-          size_t ps = idx;
-          while (idx < rest.size() &&
-                 (std::isalnum(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_'))
-            idx++;
-          if (idx > ps) m.params.emplace_back(rest.substr(ps, idx - ps));
-          while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
-          if (idx < rest.size() && rest[idx] == ',') idx++;
-          // A stray character (not identifier/comma/space/')' -- e.g. '@' or a
-          // UTF-8 lead byte) consumes nothing; bail instead of looping forever.
-          if (idx == before) {
-            lexerror("#define: malformed macro parameter list");
-            return;
+        };
+        skip_blanks();
+        // Parameters are identifiers separated by commas, as in the pre-Flex
+        // lexer (lex.cc's GETALPHA loop) and tools/lpc-syntax's macroParameters:
+        // "F(a b)", "F(1)", "F(a,)" and a stray character such as '@' or a
+        // UTF-8 lead byte are errors, not parameters.
+        if (idx < rest.size() && rest[idx] != ')') {
+          while (true) {
+            size_t ps = idx;
+            if (idx < rest.size() &&
+                (std::isalpha(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_')) {
+              while (idx < rest.size() &&
+                     (std::isalnum(static_cast<unsigned char>(rest[idx])) || rest[idx] == '_'))
+                idx++;
+            }
+            if (idx == ps) {
+              lexerror("Invalid macro argument");
+              return;
+            }
+            m.params.emplace_back(rest.substr(ps, idx - ps));
+            skip_blanks();
+            if (idx >= rest.size()) {
+              lexerror("Missing ')' in #define parameter list");
+              return;
+            }
+            if (rest[idx] == ')') break;
+            if (rest[idx] != ',') {
+              lexerror("Missing ',' in #define parameter list");
+              return;
+            }
+            idx++;  // skip ','
+            skip_blanks();
           }
         }
-        if (idx < rest.size()) idx++;  // skip ')'
+        if (idx >= rest.size()) {
+          lexerror("Missing ')' in #define parameter list");
+          return;
+        }
+        idx++;  // skip ')'
       }
       while (idx < rest.size() && (rest[idx] == ' ' || rest[idx] == '\t')) idx++;
       // trim(): a stripped trailing comment leaves trailing whitespace,
@@ -1273,7 +1216,7 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
     if (lpc_lex_emitting()) {
       // Same phase-3 rule as #define: "#undef X // why" names X, not
       // "X // why" (which silently erased nothing).
-      std::string name(trim(std::string_view(strip_directive_comments(rest))));
+      std::string name(trim(rest));
       if (pp_is_predefined(name)) {
         lexerror("Illegal to #undef a predefined value.");
       } else {
@@ -1283,17 +1226,15 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
   } else if (dir == "ifdef") {
     // Strip comments or "#ifdef X // why" looks up the wrong name and
     // silently takes the false branch.
-    bool def = pp_find_macro(trim(std::string_view(strip_directive_comments(rest)))) != nullptr;
-    bool emit = lpc_lex_emitting() && def;
-    g_compile.conds.push_back({emit, emit});
+    bool def = pp_find_macro(trim(rest)) != nullptr;
+    pp_cond_open(lpc_lex_emitting() && def);
   } else if (dir == "ifndef") {
-    bool def = pp_find_macro(trim(std::string_view(strip_directive_comments(rest)))) != nullptr;
-    bool emit = lpc_lex_emitting() && !def;
-    g_compile.conds.push_back({emit, emit});
+    bool def = pp_find_macro(trim(rest)) != nullptr;
+    pp_cond_open(lpc_lex_emitting() && !def);
   } else if (dir == "if") {
     bool cond = false;
     if (lpc_lex_emitting()) {
-      ScratchString stripped = strip_directive_comments(rest);
+      ScratchString stripped = ScratchString(rest);
       ScratchString trimmed(trim(std::string_view(stripped)));
       if (trimmed.empty()) {
         lexerror("missing expression in #if");
@@ -1301,17 +1242,22 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
         cond = (lpc_lex_eval_if_expr(trimmed, yyscanner) != 0);
       }
     }
-    g_compile.conds.push_back({cond, cond});
+    pp_cond_open(cond);
   } else if (dir == "elif") {
-    if (g_compile.conds.empty()) {
-      lexerror("unexpected #elif");
-    } else {
-      bool had = g_compile.conds.back().had_true;
-      g_compile.conds.pop_back();
-      bool outer = lpc_lex_emitting();
+    CondState* cs = pp_cond_continue("#elif");
+    if (cs) {
+      if (cs->seen_else) {
+        lexerror("#elif after #else");
+      }
+      // Evaluated against the ENCLOSING levels: this level's own current
+      // branch is being replaced.
+      bool outer = pp_outer_emitting();
+      // The #elif expression below is evaluated as emitting code iff the
+      // enclosing levels emit.
+      cs->emitting = outer;
       bool cond = false;
-      if (outer && !had) {
-        ScratchString stripped = strip_directive_comments(rest);
+      if (outer && !cs->had_true && !cs->seen_else) {
+        ScratchString stripped = ScratchString(rest);
         ScratchString trimmed(trim(std::string_view(stripped)));
         if (trimmed.empty()) {
           lexerror("missing expression in #elif");
@@ -1319,22 +1265,22 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
           cond = (lpc_lex_eval_if_expr(trimmed, yyscanner) != 0);
         }
       }
-      bool now = outer && !had && cond;
-      g_compile.conds.push_back({now, had || now});
+      cs->emitting = outer && !cs->had_true && !cs->seen_else && cond;
+      cs->had_true = cs->had_true || cs->emitting;
     }
   } else if (dir == "else") {
-    if (g_compile.conds.empty()) {
-      lexerror("unexpected #else");
-    } else {
-      bool had = g_compile.conds.back().had_true;
-      g_compile.conds.pop_back();
-      bool now = lpc_lex_emitting() && !had;
-      g_compile.conds.push_back({now, true});
+    CondState* cs = pp_cond_continue("#else");
+    if (cs) {
+      if (cs->seen_else) {
+        lexerror("#else after #else");
+      }
+      bool outer = pp_outer_emitting();
+      cs->emitting = outer && !cs->had_true && !cs->seen_else;
+      cs->had_true = true;
+      cs->seen_else = true;
     }
   } else if (dir == "endif") {
-    if (g_compile.conds.empty()) {
-      lexerror("unexpected #endif");
-    } else {
+    if (pp_cond_continue("#endif")) {
       g_compile.conds.pop_back();
     }
   } else if (dir == "include") {
@@ -1364,7 +1310,7 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
     if (lpc_lex_emitting()) {
       // Pragma payloads are word lists, so a trailing comment would read
       // as an unknown pragma word -- strip like the other parsed forms.
-      ScratchString rest_str(trim(std::string_view(strip_directive_comments(rest))));
+      ScratchString rest_str(trim(rest));
       handle_pragma(const_cast<char*>(rest_str.c_str()));
     }
   } else if (dir == "line" ||
@@ -1406,23 +1352,20 @@ static void dispatch_directive(std::string_view dir, std::string_view rest, void
 }
 
 LpcDirectiveAction lpc_lex_on_directive(const char* text, int len, void* yyscanner,
-                                        bool in_skip_mode, int pulled_lines) {
-  // The directive's own first line, for error attribution: the lexer.l
-  // rule consumed + counted the terminating newline before calling us,
-  // so current_line is already one past the directive's LAST physical
-  // line; its embedded continuations haven't been counted yet, so its
-  // FIRST line is exactly current_line - 1 -- minus any extra physical
-  // lines lpc_lex_complete_directive() pulled for a spanning /* comment.
-  // Published around the dispatch calls below via
-  // compiler_directive_start_line (see its comment in compiler.h) so
-  // yyerror()/yywarn() attribute to the directive rather than the line
-  // after it.
-  int directive_line = current_line - 1 - pulled_lines;
-
-  // Embedded continuation newlines are physical lines regardless of scan
-  // mode or whether the directive dispatches -- counted exactly once,
-  // here (the terminating newline is the lexer.l rule's job, not ours).
-  count_directive_newlines(text, len);
+                                        bool in_skip_mode, int directive_line) {
+  // The directive's own first line, for error attribution, is recorded by
+  // SC_DIRECTIVE at the '#' and handed straight here. It used to be
+  // derived -- current_line minus the terminator minus however many lines
+  // the hand-written completer had pulled -- and every physical line a
+  // directive can legally span (a backslash continuation, a block comment
+  // closing later) was a term in that subtraction. Published around the
+  // dispatch calls below via compiler_directive_start_line (see its
+  // comment in compiler.h) so yyerror()/yywarn() attribute to the
+  // directive rather than to the line after it.
+  //
+  // Continuation and comment newlines are counted where they are scanned
+  // (SC_DIRECTIVE's rules and SC_BLOCK_COMMENT's), so `text` holds one
+  // logical line with no newlines in it and nothing is counted here.
 
   // A raw NUL inside the captured directive line: the directive rule's
   // [^\n] classes are the ONE place that still deliberately absorbs NUL
@@ -1439,8 +1382,7 @@ LpcDirectiveAction lpc_lex_on_directive(const char* text, int len, void* yyscann
 
   // Fold + parse the captured line exactly once: both the skip-mode
   // classification and the full dispatch below read the same name/rest.
-  ScratchString folded = fold_backslash_newlines(std::string_view(text, len));
-  std::string_view sv(folded);
+  std::string_view sv(text, static_cast<size_t>(len));
   size_t i = 0;
   while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t')) i++;
   if (i < sv.size() && sv[i] == '#') i++;
@@ -1456,35 +1398,21 @@ LpcDirectiveAction lpc_lex_on_directive(const char* text, int len, void* yyscann
     rest.remove_suffix(1);
   }
 
-  auto* ctx = reinterpret_cast<compiler_context_t*>(yyget_extra(yyscanner));
-
   if (!in_skip_mode) {
     compiler_directive_start_line = directive_line;
     dispatch_directive(dir, rest, yyscanner);
     compiler_directive_start_line = 0;
-    if (!lpc_lex_emitting()) {
-      ctx->skip_depth = 0;
-      return LpcDirectiveAction::kEnterSkip;
-    }
-    return LpcDirectiveAction::kNone;
+    return lpc_lex_emitting() ? LpcDirectiveAction::kNone : LpcDirectiveAction::kEnterSkip;
   }
 
-  // Dead branch: track nesting by name only; dispatch nothing except a
-  // directive that can end this branch at depth 0. Everything else in a
-  // false branch -- #include, #define, unknown directives -- is skipped
-  // without validation, matching the old preprocessor's dead-branch
-  // behavior.
-  if (dir == "if" || dir == "ifdef" || dir == "ifndef") {
-    ctx->skip_depth++;
-    return LpcDirectiveAction::kNone;
-  }
-  if (ctx->skip_depth > 0) {
-    if (dir == "endif") {
-      ctx->skip_depth--;
-    }
-    return LpcDirectiveAction::kNone;
-  }
-  if (dir == "endif" || dir == "elif" || dir == "else") {
+  // Dead branch: dispatch only the conditional directives; everything else
+  // -- #include, #define, unknown directives -- is skipped without
+  // validation. A conditional nested in the dead branch is a real level on
+  // g_compile.conds (opened non-emitting, so neither its expression nor
+  // any #elif's is evaluated), which keeps its #elif/#else/#endif structure
+  // checked exactly like a live one's.
+  if (dir == "if" || dir == "ifdef" || dir == "ifndef" || dir == "endif" || dir == "elif" ||
+      dir == "else") {
     compiler_directive_start_line = directive_line;
     dispatch_directive(dir, rest, yyscanner);
     compiler_directive_start_line = 0;

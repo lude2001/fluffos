@@ -28,10 +28,10 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt update
-          sudo apt install -y build-essential autoconf automake bison expect \
-            libmysqlclient-dev libpcre3-dev libpq-dev libsqlite3-dev \
+          sudo apt install -y build-essential autoconf automake bison flex expect \
+            libmysqlclient-dev libpcre2-dev libpq-dev libsqlite3-dev \
             libssl-dev libtool libz-dev telnet libgtest-dev libjemalloc-dev \
-            libicu-dev
+            libicu-dev pkg-config libffi-dev
 
       - name: Configure
         env:

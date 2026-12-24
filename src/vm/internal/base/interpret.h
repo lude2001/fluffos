@@ -8,6 +8,7 @@
 
 #include "vm/internal/base/program.h"
 #include "vm/internal/base/svalue.h"
+#include "vm/internal/eval_limit.h"
 
 /*
  * Control stack element.
@@ -20,6 +21,10 @@
 #define FRAME_CATCH 2
 #define FRAME_FAKE 3
 #define FRAME_MASK 3
+/* The frame's kind. The low two bits are an enum, not flags: FRAME_FAKE (3)
+ * contains FRAME_CATCH's bit, so `framekind & FRAME_CATCH` is also true for
+ * a fake frame. Compare frame_kind(f) == FRAME_CATCH instead. */
+inline int frame_kind(int framekind) { return framekind & FRAME_MASK; }
 
 #define FRAME_OB_CHANGE 4
 #define FRAME_EXTERNAL 8
@@ -30,6 +35,8 @@
  * FRAME_CATCH frame, marks an acatch() region marker (no C++ recursion,
  * unlike do_catch()). */
 #define FRAME_ASYNC 32
+/* Set when function AFTER hooks should fire at F_RETURN. */
+#define FRAME_HOOKED 64
 struct defer_list {
   struct defer_list* next;
   svalue_t func;
@@ -45,6 +52,9 @@ struct control_stack_t {
   } fr;
   object_t* ob;      /* Current object */
   object_t* prev_ob; /* Save previous object */
+  /* Named target for function AFTER filters (pre-shadow). nullptr => use
+   * current_object at F_RETURN. Not ref-counted; the call keeps it alive. */
+  object_t* hook_target;
   program_t* prog;   /* Current program */
   char* pc;          /* TODO: change this to unsigned char* */
 
@@ -54,6 +64,15 @@ struct control_stack_t {
    * back to it the way restore_context() would. */
   svalue_t* save_sp;
   object_t** save_cgsp;
+#ifdef DEBUG
+  /* stack_in_use_as_temporary as it stood when this frame was pushed. An
+   * unwind cuts the value stack back to the frame, taking any foreach
+   * temporaries above it along, so the counter has to come back with them.
+   * Nothing else restores it -- error_context_t carries sp/csp/cgsp and not
+   * this -- and a NONZERO count silently disables break_point()'s stack
+   * check for all later LPC, so a leak here is permanent and quiet. */
+  int save_temporaries;
+#endif
   struct defer_list* defers;
   int num_local_variables;   /* Local + arguments */
   int function_index_offset; /* Used when executing functions in inherited
@@ -110,67 +129,89 @@ struct function_lookup_info_t {
 /* macro calls */
 #define call_program(prog, offset) eval_instruction(prog->program + offset)
 
-#define CHECK_STACK_OVERFLOW(x) \
-  if (sp + (x) >= end_of_stack) SAFE(too_deep_error = 1; error("stack overflow");)
-#define STACK_INC SAFE(CHECK_STACK_OVERFLOW(1); sp++;)
-
-#define push_svalue(x) SAFE(STACK_INC; assign_svalue_no_free(sp, x);)
-#define put_number(x) SAFE(sp->type = T_NUMBER; sp->subtype = 0; sp->u.number = (x);)
-#define put_buffer(x) SAFE(sp->type = T_BUFFER; sp->u.buf = (x);)
-#define put_undested_object(x) SAFE(sp->type = T_OBJECT; sp->u.ob = (x);)
-#define put_object(x) \
-  SAFE(if (!(x) || (x)->flags & O_DESTRUCTED)* sp = const0u; else put_undested_object(x);)
-#define put_unrefed_undested_object(x, y) \
-  SAFE(sp->type = T_OBJECT; sp->u.ob = (x); add_ref((x), y);)
-#define put_unrefed_object(x, y)                             \
-  SAFE(if (!(x) || (x)->flags & O_DESTRUCTED)* sp = const0u; \
-       else put_unrefed_undested_object(x, y);)
-/* see comments on push_constant_string */
-#define put_constant_string(x) \
-  SAFE(sp->type = T_STRING; sp->subtype = STRING_SHARED; sp->u.string = make_shared_string(x);)
-#define put_malloced_string(x) \
-  SAFE(sp->type = T_STRING; sp->subtype = STRING_MALLOC; sp->u.string = (x);)
-#define put_array(x) SAFE(sp->type = T_ARRAY; sp->u.arr = (x);)
-#define put_shared_string(x) \
-  SAFE(sp->type = T_STRING; sp->subtype = STRING_SHARED; sp->u.string = (x);)
-
+/* Evaluation stack *top* (`sp`), the push_*()/pop_*() helpers, put_/STACK
+ * macros and PoppedLvalue live in vm_stack.h -- VM internals and
+ * packages/ops only. Package efuns use vm::EfunArgs/vm::Call (included below).
+ * Other registers remain visible for control-frame bookkeeping. */
 extern program_t* current_prog;
 extern short caller_type;
 extern char* pc;
-extern svalue_t* sp;
 extern svalue_t* fp;
-extern svalue_t* const end_of_stack;
+extern svalue_t* start_of_stack;
+extern svalue_t* end_of_stack;
 extern svalue_t catch_value;
-extern control_stack_t* const control_stack;
+extern control_stack_t* control_stack;
+extern control_stack_t* control_stack_last;
 extern control_stack_t* csp;
 extern int too_deep_error;
 extern int max_eval_error;
+
+/*
+ * What an error leaves in the eval flags, and who may clear it:
+ *
+ * - too_deep_error: "Too deep recursion" / stack overflow. Catchable: once
+ *   the unwind has cut the stacks back, the depth is no longer exceeded, so
+ *   every site that catches an error clears it -- eval_note_caught_error().
+ * - max_eval_error + outoftime: an exhausted eval budget. NOT catchable from
+ *   LPC (do_catch() re-raises it; error_handler() forces outoftime back on so
+ *   a catch cannot swallow it). Only the owner of the exhausted budget clears
+ *   it: eval_budget_reset() raw-clears max_eval_error and outoftime and is
+ *   only used at boundaries where no caller's timer stays live across it (the
+ *   promise drain for a turn's deliveries in promise.cc). An outermost hook_call() clears
+ *   only max_eval_error directly and relies on raw_timer_set()
+ *   (posix_eval_timer_set()) to atomically drain/clear outoftime when
+ *   re-arming the caller's timer (never raw-clearing outoftime under unmasked
+ *   SIGVTALRM). (error_handler() clears max_eval_error once no error is in
+ *   flight but leaves outoftime set, so the exhaustion still stops the next
+ *   opcode of whoever ran out.) Clearing outoftime anywhere else hands code
+ *   that has run out of budget a fresh one (hook_call() did, for nested
+ *   handlers).
+ */
+inline void eval_note_caught_error() { too_deep_error = 0; }
+inline void eval_budget_reset() {
+  max_eval_error = 0;
+  outoftime = 0;
+}
 extern int function_index_offset;
 extern int variable_index_offset;
 extern int simul_efun_is_loading;
 extern program_t fake_prog;
-extern svalue_t global_lvalue_byte;
 extern int num_varargs;
-extern int st_num_arg;
 
 extern ref_t* global_ref_list;
 extern int lv_owner_type;
 extern refed_t* lv_owner;
 extern const char* lv_owner_str;
+/* The container that held the string a string-char lvalue was armed on
+ * (0 when the string sat in a local, a global or behind a ref). */
+extern int lv_parent_type;
+extern refed_t* lv_parent;
+/* Drop the temporary container a member lvalue parked (see interpret.cc);
+ * only safe when no store is in flight, e.g. from check_memory(). */
+void release_parked_lvalue_owner();
 
 void kill_ref(ref_t*);
 ref_t* make_ref(void);
 
-/* += / -= on the active string codepoint lvalue (T_LVALUE_CODEPOINT);
- * returns the resulting codepoint. */
-LPC_INT codepoint_lvalue_add(LPC_INT delta);
+/* += / -= on a T_LVALUE_CODEPOINT slot; returns the resulting codepoint. */
+LPC_INT codepoint_lvalue_add(svalue_t* lval, LPC_INT delta);
+
+/* The evaluation-stack API for efuns and driver call sites, in namespace vm:
+ * efun_args.h's EfunArgs, Call and CallResult, and value.h's Value,
+ * StringArg and Arg. */
+#include "vm/internal/base/efun_args.h"
 
 /* Convert a string (raw UTF-8 bytes) or array of ints 0..255 into a fresh
  * buffer; errors on anything else. Caller owns the result. */
 buffer_t* svalue_to_buffer_bytes(svalue_t* from);
 
 void call_direct(object_t*, int, int, int);
-std::pair<program_t*, int> get_function_at_index(program_t* prog, int findex);
+// Resolves findex in prog to its defining program and that program's own
+// function index. If fio/vio are given, the inherit offsets walked on the way
+// are ADDED to them: start them at the offsets prog itself runs at (0 for an
+// object's own program) to get the offsets the definition must run at.
+std::pair<program_t*, int> get_function_at_index(program_t* prog, int findex,
+                                                 int* fio = nullptr, int* vio = nullptr);
 // Pad varargs callees + evaluate default-argument helper closures (caller
 // context) before a direct call; returns the new argument count. See
 // interpret.cc for the paths that share it.
@@ -185,7 +226,11 @@ void remove_fake_frame(void);
 void push_indexed_lvalue(int);
 void setup_variables(int, int, int);
 
-void process_efun_callback(int, function_to_call_t*, int);
+/* An efun left the stack `off` slots away from where its spec says it
+ * should (both dispatchers check after every call): a driver bug. */
+[[noreturn]] void efun_stack_mismatch(const char* efun, int num_arg, ptrdiff_t off);
+/* argc is the efun's arity (efuns call EfunArgs::process_callback()). */
+void process_efun_callback(int narg, function_to_call_t* ftc, int f, int argc);
 svalue_t* call_efun_callback(function_to_call_t*, int);
 svalue_t* safe_call_efun_callback(function_to_call_t*, int);
 const char* type_name(int c);
@@ -199,7 +244,7 @@ void call___INIT(object_t*);
 array_t* call_all_other(array_t*, const char*, int);
 const char* function_exists(const char*, object_t*, int);
 void mark_apply_low_cache(void);
-void translate_absolute_line(int, unsigned short*, int*, int*, unsigned short* end = nullptr);
+void translate_absolute_line(int, lpc_file_info_t*, int*, int*, lpc_file_info_t* end = nullptr);
 char* add_slash(const char* const);
 int strpref(const char*, const char*);
 void do_trace(const char*, const char*, const char*);
@@ -210,8 +255,8 @@ char* get_line_number(char*, const program_t*);
 void get_line_number_info(const char**, int*);
 void reset_machine(int);
 void unlink_string_svalue(svalue_t*);
-void copy_lvalue_range(svalue_t*);
-void assign_lvalue_range(svalue_t*);
+void copy_lvalue_range(svalue_t* lval, svalue_t* from);
+void assign_lvalue_range(svalue_t* lval, svalue_t* from);
 void debug_perror(const char*, const char*);
 
 #ifndef NO_SHADOWS

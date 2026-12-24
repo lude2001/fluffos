@@ -102,7 +102,7 @@ void set_this_user set_this_player(object | int);
 #endif
 
 string lower_case(string);
-string replace_string(string, string, string, ...);
+string replace_string(string, string, string, int | void, int | void);
 int restore_object(string, void | int);
 mixed save_object(string | int | void, void | int);
 string save_variable(mixed);
@@ -235,6 +235,7 @@ mapping unique_mapping(mixed *, string | function, ...);
 string *deep_inherit_list(object default:F__THIS_OBJECT);
 string *shallow_inherit_list(object default:F__THIS_OBJECT);
 string *inherit_list shallow_inherit_list(object default:F__THIS_OBJECT);
+string *include_list(object default:F__THIS_OBJECT);
 void printf(string, ...);
 string sprintf(string, ...);
 int mapp(mixed);
@@ -389,8 +390,19 @@ mixed promise_result(promise);
 /* the *p() type test for T_PROMISE; `mixed`, not `promise`, because the
    whole point is to ask about a value whose type is not known statically */
 int promisep(mixed);
+/* combinators over an array of promises; a non-promise element counts as
+   already fulfilled with itself, so map() output can be passed straight in */
+promise promise_all(mixed *);
+promise promise_any(mixed *);
+promise promise_race(mixed *);
+promise promise_all_settled(mixed *);
+/* ask an async function body to give up: its next await raises. Returns 1 if
+   a cancellation was armed, 0 if there was nothing left to cancel. */
+int promise_cancel(promise);
 /* pending suspended async function frames, most recently parked last */
 mixed async_info(int default: 0);
+/* pending promises by creating object; like call_out_info(), a listing only */
+mapping *promise_info();
 /* a promise fulfilled on the next pass of the event loop, after the driver
    has polled sockets and fired due timers -- `await async_yield();` is the
    cooperative preemption point for a long async function */

@@ -120,6 +120,7 @@ nosave mixed *_efuns = ({
   ({ "id_matrix", (: id_matrix :) }),
 #endif
   ({ "implode", (: implode :) }),
+  ({ "include_list", (: include_list :) }),
   ({ "in_edit", (: in_edit :) }),
   ({ "in_input", (: in_input :) }),
   ({ "inherit_list", (: inherit_list :) }),
@@ -317,6 +318,8 @@ nosave mixed *_efuns = ({
   ({ "write_buffer", (: write_buffer :) }),
   ({ "write_bytes", (: write_bytes :) }),
   ({ "write_file", (: write_file :) }),
+  ({ "zone_names", (: zone_names :) }),
+  ({ "zone_offset", (: zone_offset :) }),
   ({ "zonetime", (: zonetime :) }),
 
   // operators

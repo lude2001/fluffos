@@ -14,11 +14,15 @@ env:
 jobs:
   build-and-test:
     name: ${{ matrix.build }}
-    runs-on: macos-14
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        build: [Debug, RelWithDebInfo]
+        include:
+          - build: Debug
+            runner: macos-15-intel
+          - build: RelWithDebInfo
+            runner: macos-26-intel
 
     steps:
       - name: Checkout
@@ -28,21 +32,17 @@ jobs:
         env:
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
         run: |
-          brew install cmake pkg-config pcre libgcrypt openssl jemalloc icu4c \
-            mysql sqlite3 googletest
+          brew install cmake pkg-config pcre2 libgcrypt openssl jemalloc icu4c \
+            mysql sqlite3 googletest libffi
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "ICU_ROOT=$(brew --prefix icu4c)" >> "$GITHUB_ENV"
 
       - name: Configure
-        env:
-          OPENSSL_ROOT_DIR: /opt/homebrew/opt/openssl@3
-          ICU_ROOT: /opt/homebrew/opt/icu4c
         run: |
           mkdir build && cd build
           cmake -DCMAKE_BUILD_TYPE=${{ matrix.build }} -DPACKAGE_DB_SQLITE=2 ..
 
       - name: Build
-        env:
-          OPENSSL_ROOT_DIR: /opt/homebrew/opt/openssl@3
-          ICU_ROOT: /opt/homebrew/opt/icu4c
         run: cd build && make -j$(sysctl -n hw.ncpu) install
 
       - name: Run Unit Tests
