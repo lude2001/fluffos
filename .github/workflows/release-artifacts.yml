@@ -34,21 +34,22 @@ jobs:
       - name: Setup MSYS2
         uses: msys2/setup-msys2@v2
         with:
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-zstd
-            mingw-w64-x86_64-curl
-            mingw-w64-x86_64-pcre2
-            mingw-w64-x86_64-libffi
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-icu
-            mingw-w64-x86_64-sqlite3
-            mingw-w64-x86_64-jemalloc
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-libmariadbclient
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-pcre2
+            mingw-w64-ucrt-x86_64-libffi
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-icu
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-jemalloc
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libmariadbclient
             bison
             flex
             git
@@ -74,6 +75,8 @@ jobs:
 
       - name: Build Windows distribution and installer
         shell: cmd
+        env:
+          FLUFFOS_MSYSTEM: UCRT64
         run: build.cmd
 
       - name: Resolve artifact version

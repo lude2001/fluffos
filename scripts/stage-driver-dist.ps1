@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$DistDir,
     [Parameter(Mandatory = $true)]
-    [string]$Msys2Root
+    [string]$Msys2Root,
+    [ValidateSet("mingw64","ucrt64")][string]$Prefix = "mingw64"
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,7 +46,7 @@ $driverPath = Join-Path $BuildDir "src\driver.exe"
 $lpcprjPath = Join-Path $BuildDir "src\lpcprj.exe"
 $lpccpPath = Join-Path $BuildDir "src\lpccp.exe"
 $lpcdbgPath = Join-Path $BuildDir "src\lpcdbg.exe"
-$msysBinDir = Join-Path $Msys2Root "mingw64\bin"
+$msysBinDir = Join-Path $Msys2Root "$Prefix\bin"
 $objdumpPath = Join-Path $msysBinDir "objdump.exe"
 
 if (-not (Test-Path $driverPath)) {
