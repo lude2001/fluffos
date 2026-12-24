@@ -890,6 +890,9 @@ else ()
   # Thin Windows launcher used by the local installer. It deliberately stays
   # outside libdriver so upstream driver internals remain untouched.
   add_executable(lpcprj "main_lpcprj.cc")
+  if (WIN32)
+    target_link_libraries(lpcprj PRIVATE bcrypt)
+  endif ()
 
   add_executable(lpccp "extensions/compile_service/main_lpccp.cc")
   if (NOT WIN32)

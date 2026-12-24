@@ -101,6 +101,10 @@ jobs:
         shell: powershell
         run: .\scripts\test-install-image-layout.ps1 -InstallImageDir .\build\install-image
 
+      - name: Verify local debug session
+        shell: pwsh
+        run: .\scripts\test-local-debug.ps1 -InstallImage .\build\install-image
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:

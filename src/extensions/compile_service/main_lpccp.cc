@@ -13,6 +13,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "extensions/compile_service/local_debug.h"
 #endif
 
 namespace {
@@ -96,8 +97,12 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  const std::string id =
-      args.use_explicit_id ? args.config_or_id : compile_service::make_compile_service_id(args.config_or_id);
+  const std::string id = args.use_explicit_id ? args.config_or_id :
+#ifdef _WIN32
+      local_debug::client_id(args.config_or_id);
+#else
+      compile_service::make_compile_service_id(args.config_or_id);
+#endif
   const auto pipe_name = compile_service::make_compile_service_pipe_name(id);
   auto request = compile_service::CompileServiceRequest{};
   request.op = args.op;

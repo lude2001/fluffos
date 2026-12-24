@@ -8,6 +8,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
+#include "extensions/compile_service/local_debug.h"
 #endif
 
 namespace fs = std::filesystem;
@@ -174,9 +175,11 @@ int main(int argc, char ** /*argv*/) {
     SetEnvironmentVariableW(L"PATH", updated_path.c_str());
     SetEnvironmentVariableW(L"MARIADB_TLS_DISABLE_PEER_VERIFICATION", L"1");
 
+    local_debug::Launch debug;
+    const auto runtime_config = debug.prepare(config_path, install_root);
     std::wstring command_line = quote_windows_argument(driver_path.native());
     command_line.push_back(L' ');
-    command_line.append(quote_windows_argument(config_path.native()));
+    command_line.append(quote_windows_argument(runtime_config.native()));
     for (size_t i = 2; i < args.size(); i++) {
       command_line.push_back(L' ');
       command_line.append(quote_windows_argument(args[i]));
@@ -196,6 +199,15 @@ int main(int argc, char ** /*argv*/) {
       return 2;
     }
 
+    try {
+      debug.publish(process_info);
+    } catch (...) {
+      TerminateProcess(process_info.hProcess, 2);
+      WaitForSingleObject(process_info.hProcess, INFINITE);
+      CloseHandle(process_info.hThread);
+      CloseHandle(process_info.hProcess);
+      throw;
+    }
     WaitForSingleObject(process_info.hProcess, INFINITE);
 
     DWORD exit_code = 0;
