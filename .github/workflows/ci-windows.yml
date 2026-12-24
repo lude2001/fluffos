@@ -65,12 +65,18 @@ jobs:
       - name: Build
         run: cd build && make -j$(nproc) install
 
-      - name: Verify local debugger launch and compiler routing
+      - name: Stage local debugger test image
         run: |
           mkdir -p build/local-test/{bin,libexec/fluffos}
           cp build/src/{lpccp,lpcprj}.exe build/local-test/bin/
           cp build/src/driver.exe build/local-test/libexec/fluffos/
-          pwsh.exe -NoProfile -File scripts/test-local-debug.ps1 -InstallImage build/local-test
+          echo "FLUFFOS_TEST_BIN=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
+
+      - name: Verify local debugger launch and compiler routing
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:FLUFFOS_TEST_BIN;$env:PATH"
+          ./scripts/test-local-debug.ps1 -InstallImage build/local-test
 
       - name: Run Unit Tests
         run: cd build && ctest --output-on-failure -LE testsuite
