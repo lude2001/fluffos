@@ -894,7 +894,10 @@ else ()
     target_link_libraries(lpcprj PRIVATE bcrypt)
   endif ()
 
-  add_executable(lpccp "extensions/compile_service/main_lpccp.cc")
+  add_executable(lpccp
+    "extensions/compile_service/main_lpccp.cc"
+    "extensions/compile_service/compile_service_transport.cc"
+    )
   if (NOT WIN32)
     target_link_libraries(lpccp PRIVATE Threads::Threads)
   endif ()
