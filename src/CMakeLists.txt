@@ -5,7 +5,7 @@ option(USE_JEMALLOC "Build driver with jemalloc support" ON)
 option(ENABLE_SANITIZER "Build driver with sanitizer support" OFF)
 option(BUILD_FUZZERS "Build AFL++/libFuzzer investigation harnesses (not shipped functionality)" OFF)
 option(ENABLE_LUDE_COMPILE_SERVICE
-  "Build the local Windows runtime compile-service extension into driver" OFF)
+  "Build the local runtime compile-service extension into driver" OFF)
 # Packages
 option(PACKAGE_ASYNC "async package" ON)
 option(PACKAGE_COMPRESS "compress package" ON)

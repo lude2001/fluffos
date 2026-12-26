@@ -20,6 +20,7 @@
 #include "extensions/compile_service/compile_service.h"
 #include "extensions/compile_service/compile_service_client.h"
 #include "extensions/compile_service/compile_service_protocol.h"
+#include "extensions/compile_service/compile_service_transport.h"
 #include "extensions/compile_service/runtime_compile_request.h"
 
 namespace {
@@ -224,7 +225,12 @@ TEST(CompileServiceProtocol, PipeNameIsDerivedFromId) {
   auto id = make_compile_service_id("lpc_example_http/config.hell");
   auto pipe_name = make_compile_service_pipe_name(id);
 
+#ifdef _WIN32
   EXPECT_TRUE(pipe_name.rfind("\\\\.\\pipe\\fluffos-lpccp-", 0) == 0);
+#else
+  EXPECT_NE(pipe_name.find("fluffos-lpccp-"), std::string::npos);
+  EXPECT_TRUE(pipe_name.size() >= 5 && pipe_name.substr(pipe_name.size() - 5) == ".sock");
+#endif
   EXPECT_NE(pipe_name.find(id), std::string::npos);
 }
 
@@ -786,6 +792,32 @@ TEST(CompileServiceTransport, ConcurrentPipeClientsCanBothReceiveResponses) {
   ASSERT_TRUE(second_result->response.has_value());
   EXPECT_TRUE(first_result->response->ok);
   EXPECT_TRUE(second_result->response->ok);
+}
+#endif
+
+#ifndef _WIN32
+TEST(CompileServiceTransport, UnixSocketRoundTripUsesTheSharedProtocol) {
+  CompileServiceTestGuard guard;
+  FakeExecutorState state;
+  g_fake_executor_state = &state;
+  set_compile_service_request_executor_for_testing(&fake_serializing_executor);
+
+  ASSERT_TRUE(start_compile_service("testsuite/etc/config.test"));
+  const auto endpoint = make_compile_service_pipe_name(compile_service_id());
+  auto connection = TransportConnection::connect(endpoint, std::chrono::seconds(2), nullptr);
+  ASSERT_TRUE(connection.has_value());
+
+  CompileServiceRequest request;
+  request.op = "compile";
+  request.target = "/queue/unix.c";
+  ASSERT_TRUE(connection->write_line(nlohmann::json(request).dump(), nullptr));
+  ASSERT_TRUE(process_one_request_within(std::chrono::seconds(2)));
+
+  std::string response_text;
+  ASSERT_TRUE(connection->read_line(&response_text, nullptr));
+  const auto response = nlohmann::json::parse(response_text).get<CompileServiceResponse>();
+  EXPECT_TRUE(response.ok);
+  EXPECT_EQ(response.target, "/queue/unix.c");
 }
 #endif
 }  // namespace

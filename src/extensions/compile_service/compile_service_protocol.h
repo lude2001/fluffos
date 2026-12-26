@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
@@ -12,6 +13,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace compile_service {
 
@@ -173,8 +178,24 @@ inline std::string make_compile_service_id(std::string_view config_path) {
   return to_hex_64(fnv1a_64(normalize_compile_service_path(config_path)));
 }
 
-inline std::string make_compile_service_pipe_name(std::string_view id) {
+inline std::string make_compile_service_endpoint(std::string_view id) {
+#ifdef _WIN32
   return std::string("\\\\.\\pipe\\fluffos-lpccp-") + std::string(id);
+#else
+  std::filesystem::path root;
+  if (const char *runtime = std::getenv("XDG_RUNTIME_DIR"); runtime != nullptr && *runtime != '\0') {
+    root = runtime;
+  } else {
+    root = std::filesystem::temp_directory_path();
+  }
+  root /= "fluffos-lpccp-" + std::to_string(static_cast<unsigned long long>(geteuid()));
+  return (root / (std::string(id) + ".sock")).string();
+#endif
+}
+
+// Kept as a source-compatible alias for existing callers and policy fixtures.
+inline std::string make_compile_service_pipe_name(std::string_view id) {
+  return make_compile_service_endpoint(id);
 }
 
 }  // namespace compile_service
