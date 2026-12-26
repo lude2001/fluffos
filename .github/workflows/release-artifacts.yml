@@ -354,7 +354,7 @@ jobs:
   macos-production:
     name: macOS production runtime
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout
