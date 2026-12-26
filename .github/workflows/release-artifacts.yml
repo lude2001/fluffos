@@ -13,7 +13,6 @@ on:
           - windows
           - linux
           - linux-static
-          - macos
   push:
     tags:
       - 'v*'
@@ -351,73 +350,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  macos-production:
-    name: macOS production runtime
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
-    runs-on: macos-15-intel
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Trust workspace for Git metadata
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Install dependencies
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_ANALYTICS: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
-        run: |
-          brew install --force-bottle cmake pkg-config pcre2 libgcrypt openssl jemalloc icu4c \
-            mysql sqlite3 googletest libffi
-
-      - name: Configure
-        env:
-          OPENSSL_ROOT_DIR: /opt/homebrew/opt/openssl@3
-          ICU_ROOT: /opt/homebrew/opt/icu4c
-        run: |
-          cmake -S . -B build/release \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DMARCH_NATIVE=OFF \
-            -DPACKAGE_DB_SQLITE=2 \
-            -DCMAKE_INSTALL_PREFIX="$PWD/package/fluffos"
-
-      - name: Build and install
-        env:
-          OPENSSL_ROOT_DIR: /opt/homebrew/opt/openssl@3
-          ICU_ROOT: /opt/homebrew/opt/icu4c
-        run: cmake --build build/release --target install -j"$(sysctl -n hw.ncpu)"
-
-      - name: Package macOS runtime
-        run: |
-          version="$(sed -n 's/^#define PROJECT_VERSION "fluffos \(.*\)"$/\1/p' build/release/src/config.h)"
-          if [ -z "$version" ] || [ "$version" = "-uncommited" ] || [ "$version" = "unknown" ]; then
-            date_part="$(git log -1 --date=format:%Y%m%d --format=%cd)"
-            upstream_part="$(git log --committer='Yucong Sun' -1 --format=%h || true)"
-            head_part="$(git rev-parse --short HEAD)"
-            version="$date_part"
-            if [ -n "$upstream_part" ]; then
-              version="$version-$upstream_part"
-            fi
-            if [ "$head_part" != "$upstream_part" ]; then
-              version="$version-$head_part"
-            fi
-          fi
-          arch="$(uname -m)"
-          tar -C package -czf "fluffos-${version}-macos-${arch}.tar.gz" fluffos
-
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: fluffos-macos-production
-          path: fluffos-*-macos-*.tar.gz
-          if-no-files-found: error
-          retention-days: 14
-
   publish-release:
     name: Publish GitHub Release assets
     runs-on: ubuntu-24.04
@@ -425,7 +357,6 @@ jobs:
       - windows-artifacts
       - linux-production
       - linux-static-production
-      - macos-production
     if: startsWith(github.ref, 'refs/tags/v')
 
     steps:
