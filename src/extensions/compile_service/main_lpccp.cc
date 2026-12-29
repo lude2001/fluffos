@@ -10,10 +10,6 @@
 #include "extensions/compile_service/compile_service_protocol.h"
 #include "extensions/compile_service/compile_service_transport.h"
 
-#ifdef _WIN32
-#include "extensions/compile_service/local_debug.h"
-#endif
-
 namespace {
 void print_usage() {
   std::cerr << compile_service::format_compile_service_usage();
@@ -55,12 +51,8 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  const std::string id = args.use_explicit_id ? args.config_or_id :
-#ifdef _WIN32
-      local_debug::client_id(args.config_or_id);
-#else
-      compile_service::make_compile_service_id(args.config_or_id);
-#endif
+  const std::string id =
+      args.use_explicit_id ? args.config_or_id : compile_service::make_compile_service_id(args.config_or_id);
   const auto endpoint = compile_service::make_compile_service_endpoint(id);
   auto request = compile_service::CompileServiceRequest{};
   request.op = args.op;
